@@ -59,12 +59,14 @@ extern double ProfitLockFraction = 0.5;
 const int TRADE_INTERVAL_MS = 2000;
 
 // OCOの進行を一つの状態で管理する。取消完了まで旧ticketを上書きしない。
-enum PairState { PAIR_CANCEL, PAIR_IDLE, PAIR_BUY, PAIR_SELL, PAIR_ACTIVE, PAIR_CHECK, PAIR_DOUBLE };
+enum PairState { PAIR_CANCEL, PAIR_IDLE, PAIR_BUY, PAIR_SELL, PAIR_ACTIVE, PAIR_CHECK, PAIR_DOUBLE, PAIR_MODIFY };
 PairState gPairState=PAIR_CANCEL;
 int gBuyStopTicket=-1, gSellStopTicket=-1;
 struct Prices { double buy,buySL,sell,sellSL; };
 Prices gPairPrice;
 double gPairLots=0;
+string gPairReason="";
+datetime gSkippedBar=0;
 datetime gPairBar=0, gPairStarted=0;
 uint gPairStartedTick=0; // 期限は予約時でなく最初のOrderSendから数える。
 
@@ -339,6 +341,7 @@ bool CancelAllPendingOrders(bool &called)
 // 初回計算と送信直前の再確認を共用。1=有効、0=条件不成立、-1=注文を読めない。
 int PairConditions(Prices &p,double &lots,bool submitting)
 {
+   gPairReason="PRICE_SPEC";
    double point=MarketInfo(Symbol(),MODE_POINT), tick=MarketInfo(Symbol(),MODE_TICKSIZE);
    double stop=MarketInfo(Symbol(),MODE_STOPLEVEL);
    if(point<=0 || tick<=0 || stop<0) return(0);
@@ -354,6 +357,7 @@ int PairConditions(Prices &p,double &lots,bool submitting)
          MathAbs(p.sell-alignedSell)>tolerance || MathAbs(p.sellSL-alignedSellSL)>tolerance) return(0);
       p.buy=alignedBuy; p.buySL=alignedBuySL; p.sell=alignedSell; p.sellSL=alignedSellSL;
    }
+   gPairReason="ORDER_READ";
    int positions=0;
    for(int i=OrdersTotal()-1;i>=0;i--){
       if(!OrderSelect(i,SELECT_BY_POS)) return(-1);
@@ -361,13 +365,17 @@ int PairConditions(Prices &p,double &lots,bool submitting)
       positions++;
       double price=NormalizeDouble(MathRound(OrderOpenPrice()/tick)*tick,Digits);
       if((OrderType()==OP_BUY && MathAbs(price-p.buy)<=tolerance) ||
-         (OrderType()==OP_SELL && MathAbs(price-p.sell)<=tolerance)) return(0);
+         (OrderType()==OP_SELL && MathAbs(price-p.sell)<=tolerance)){ gPairReason="DUPLICATE_POSITION"; return(0); }
    }
    RefreshRates();
-   if((MaxOpenPositions>0 && positions>=MaxOpenPositions) || Ask<=Bid ||
-      Ask-Bid>MaxSpreadPips*gPipsPoint || p.buy-Ask<minimum || Bid-p.sell<minimum ||
+   if(MaxOpenPositions>0 && positions>=MaxOpenPositions){ gPairReason="POSITION_LIMIT"; return(0); }
+   if(Ask<=Bid){ gPairReason="QUOTE"; return(0); }
+   if(Ask-Bid>MaxSpreadPips*gPipsPoint){ gPairReason="SPREAD"; return(0); }
+   gPairReason="ENTRY_SL_DISTANCE";
+   if(p.buy-Ask<minimum || Bid-p.sell<minimum ||
       p.buy-p.buySL<minimum || p.sellSL-p.sell<minimum ||
       p.buy-p.buySL>=SLLimitPips*gPipsPoint || p.sellSL-p.sell>=SLLimitPips*gPipsPoint) return(0);
+   gPairReason="LOT_SPEC";
    double value=MarketInfo(Symbol(),MODE_TICKVALUE), step=MarketInfo(Symbol(),MODE_LOTSTEP);
    double minLot=MarketInfo(Symbol(),MODE_MINLOT), maxLot=MarketInfo(Symbol(),MODE_MAXLOT);
    if(value<=0 || step<=0 || minLot<=0 || maxLot<minLot) return(0);
@@ -377,6 +385,7 @@ int PairConditions(Prices &p,double &lots,bool submitting)
    double rawLots=MathMin(MathMin(risk/buyLoss,risk/sellLoss),maxLot);
    double halfLots=NormalizeLotsDown(rawLots/2.0,step);
    lots=NormalizeDouble(halfLots*2.0,8);
+   gPairReason="LOT_SIZE";
    if(halfLots<minLot || NormalizeDouble(lots-halfLots,8)<minLot || lots>maxLot+1e-8) return(0);
    ResetLastError();
    double buyMargin=AccountFreeMarginCheck(Symbol(),OP_BUY,lots);
@@ -384,8 +393,10 @@ int PairConditions(Prices &p,double &lots,bool submitting)
    ResetLastError();
    double sellMargin=AccountFreeMarginCheck(Symbol(),OP_SELL,lots);
    int sellError=GetLastError();
-   return(buyError==0 && sellError==0 && buyMargin>=capital*FreeMarginBufferPercent/100.0 &&
-          sellMargin>=capital*FreeMarginBufferPercent/100.0 ? 1 : 0);
+   gPairReason="MARGIN";
+   if(buyError==0 && sellError==0 && buyMargin>=capital*FreeMarginBufferPercent/100.0 &&
+      sellMargin>=capital*FreeMarginBufferPercent/100.0){ gPairReason=""; return(1); }
+   return(0);
 }
 
 // 半分決済の記録はAPI前にも保存する。負値の間は結果不明でも再決済しない。
@@ -533,8 +544,12 @@ void OnTick()
                    (gPairStarted>0 && (IsTesting() ? TimeCurrent()-gPairStarted>(int)MyOrderWaitingTime :
                     (uint)(GetTickCount()-gPairStartedTick)>MyOrderWaitingTime*1000)));
       if(buy>=2 || sell>=2 || expired || gPairState==PAIR_DOUBLE ||
-         (gPairState==PAIR_ACTIVE && (buy!=1 || sell!=1)) || (gPairState==PAIR_SELL && buy!=1)){
+         ((gPairState==PAIR_ACTIVE || gPairState==PAIR_MODIFY) && (buy!=1 || sell!=1)) || (gPairState==PAIR_SELL && buy!=1)){
          // 旧ペア取消中に片側が約定しても、次ペアの予約まで消さない。
+         if(expired && gSkippedBar!=gPairBar){
+            gSkippedBar=gPairBar;
+            Print(gLogIdentity,"event=ENTRY_SKIPPED bar=",TimeToString(gPairBar)," reason=PAIR_DEADLINE");
+         }
          if(expired || gPairState!=PAIR_CANCEL) gPairBar=0;
          if(gSendNumber<=0) gPairState=PAIR_CANCEL;
       }
@@ -550,6 +565,97 @@ void OnTick()
          else if(cleared && readable && buy!=1 && sell!=1 && gSendNumber<=0){
             gBuyStopTicket=-1; gSellStopTicket=-1;
             gPairState=gPairBar>0 ? PAIR_BUY : PAIR_IDLE;
+         }
+      }
+   }
+
+   // 既存OCOを1脚ずつ更新する。両脚を毎回照合し、結果不明の変更は再送しない。
+   if(gPairState==PAIR_MODIFY && gSendStateReadable && quoteFresh && readable && startupReady &&
+      !called && !gReleasePending && TC_Begin()){
+      double lots=0;
+      int valid=PairConditions(gPairPrice,lots,true);
+      double freeze=MarketInfo(Symbol(),MODE_FREEZELEVEL)*Point;
+      bool current=valid==1 && MathAbs(lots-gPairLots)<1e-8 && freeze>=0 &&
+                   iTime(NULL,PERIOD_H1,0)==gPairBar;
+      bool buyDone=false, sellDone=false;
+      double buyPrice=0, sellPrice=0;
+      int count=0;
+      for(int i=OrdersTotal()-1;i>=0;i--){
+         if(!OrderSelect(i,SELECT_BY_POS)){ current=false; break; }
+         if(OwnOrder() && OrderType()>=OP_BUYLIMIT) count++;
+      }
+      if(count!=2) current=false;
+      // 変更対象の反対脚も含め、種類・数量・既存価格のFreezeLevelを確認する。
+      for(int leg=0;leg<2;leg++){
+         int ticket=leg==0 ? gBuyStopTicket : gSellStopTicket;
+         if(!OrderSelect(ticket,SELECT_BY_TICKET) || !OwnOrder() || OrderCloseTime()!=0 ||
+            OrderType()!=(leg==0 ? OP_BUYSTOP : OP_SELLSTOP) || MathAbs(OrderLots()-gPairLots)>1e-8 ||
+            OrderTakeProfit()!=0 || OrderExpiration()!=0){ current=false; continue; }
+         RefreshRates();
+         double oldDistance=leg==0 ? OrderOpenPrice()-Ask : Bid-OrderOpenPrice();
+         double newDistance=leg==0 ? gPairPrice.buy-Ask : Bid-gPairPrice.sell;
+         if(oldDistance<=freeze || newDistance<=freeze) current=false;
+         bool done=MathAbs(OrderOpenPrice()-(leg==0 ? gPairPrice.buy : gPairPrice.sell))<=Point/10.0 &&
+                   MathAbs(OrderStopLoss()-(leg==0 ? gPairPrice.buySL : gPairPrice.sellSL))<=Point/10.0;
+         if(leg==0){ buyDone=done; buyPrice=OrderOpenPrice(); }
+         else { sellDone=done; sellPrice=OrderOpenPrice(); }
+      }
+      if(MathAbs(buyPrice-gPairPrice.buy)>Point/10.0 && MathAbs(sellPrice-gPairPrice.sell)>Point/10.0) current=false;
+      if(!current){
+         if(gSkippedBar!=gPairBar){
+            gSkippedBar=gPairBar;
+            Print(gLogIdentity,"event=ENTRY_SKIPPED bar=",TimeToString(gPairBar)," reason=",
+                  valid!=1 ? gPairReason : MathAbs(lots-gPairLots)>1e-8 ? "LOT_CHANGED" : "MODIFY_REVALIDATION");
+         }
+         TC_End(false); gPairState=PAIR_CANCEL; gPairBar=0;
+      }
+      else if(buyDone && sellDone){ TC_End(false); gPairState=PAIR_ACTIVE; gPairBar=0; }
+      else{
+         // トリガーを維持する脚を先に更新し、その後もう一脚を更新する。
+         bool modifyBuy=!buyDone && (sellDone || MathAbs(buyPrice-gPairPrice.buy)<=Point/10.0 ||
+                                    MathAbs(sellPrice-gPairPrice.sell)>Point/10.0);
+         int ticket=modifyBuy ? gBuyStopTicket : gSellStopTicket;
+         if(!OrderSelect(ticket,SELECT_BY_TICKET) || !OwnOrder() || OrderCloseTime()!=0 ||
+            OrderType()!=(modifyBuy ? OP_BUYSTOP : OP_SELLSTOP) ||
+            (!IsTesting() && !IsConnected())){
+            if(gSkippedBar!=gPairBar){
+               gSkippedBar=gPairBar;
+               Print(gLogIdentity,"event=ENTRY_SKIPPED bar=",TimeToString(gPairBar)," reason=MODIFY_TICKET_OR_CONNECTION");
+            }
+            TC_End(false); gPairState=PAIR_CANCEL; gPairBar=0;
+         }
+         else{
+            if(gPairStarted==0){ gPairStarted=TimeCurrent(); gPairStartedTick=GetTickCount(); }
+            double takeProfit=OrderTakeProfit();
+            datetime expiration=OrderExpiration();
+            ResetLastError();
+            bool modified=OrderModify(ticket,modifyBuy ? gPairPrice.buy : gPairPrice.sell,
+                                      modifyBuy ? gPairPrice.buySL : gPairPrice.sellSL,takeProfit,expiration,
+                                      modifyBuy ? clrBlue : clrRed);
+            int error=GetLastError();
+            gReleasePending=!TC_End(true); called=true;
+            Print(gLogIdentity,"event=TRADE_REQUEST_DONE action=PAIR_MODIFY ticket=",ticket," error=",error," success=",modified);
+            // 成否にかかわらず実注文を再読する。途中約定は次Tickの通常OCO取消へ渡す。
+            bool confirmed=true;
+            bool complete=true;
+            for(int leg=0;leg<2;leg++){
+               int checkTicket=leg==0 ? gBuyStopTicket : gSellStopTicket;
+               if(!OrderSelect(checkTicket,SELECT_BY_TICKET) || !OwnOrder() || OrderCloseTime()!=0 ||
+                  OrderType()!=(leg==0 ? OP_BUYSTOP : OP_SELLSTOP) ||
+                  MathAbs(OrderLots()-gPairLots)>1e-8 || OrderTakeProfit()!=0 || OrderExpiration()!=0){ confirmed=false; continue; }
+               bool done=MathAbs(OrderOpenPrice()-(leg==0 ? gPairPrice.buy : gPairPrice.sell))<=Point/10.0 &&
+                         MathAbs(OrderStopLoss()-(leg==0 ? gPairPrice.buySL : gPairPrice.sellSL))<=Point/10.0;
+               if(!done) complete=false;
+               if(checkTicket==ticket && !done) confirmed=false;
+            }
+            if(!confirmed || (!modified && !complete)){
+               if(gSkippedBar!=gPairBar){
+                  gSkippedBar=gPairBar;
+                  Print(gLogIdentity,"event=ENTRY_SKIPPED bar=",TimeToString(gPairBar)," reason=MODIFY_UNCONFIRMED");
+               }
+               gPairState=PAIR_CANCEL; gPairBar=0;
+            }
+            else if(complete){ gPairState=PAIR_ACTIVE; gPairBar=0; }
          }
       }
    }
@@ -570,6 +676,12 @@ void OnTick()
       else if(valid==0 || MathAbs(lots-gPairLots)>1e-8 || expired ||
               (gPairState==PAIR_SELL && leg!=1) || Ask<=Bid || Ask-Bid>MaxSpreadPips*gPipsPoint ||
               gPairPrice.buy-Ask<minimum || Bid-gPairPrice.sell<minimum){
+         if(gSkippedBar!=gPairBar){
+            gSkippedBar=gPairBar;
+            Print(gLogIdentity,"event=ENTRY_SKIPPED bar=",TimeToString(gPairBar)," reason=",
+                  expired ? "PAIR_DEADLINE" : valid==0 ? gPairReason :
+                  MathAbs(lots-gPairLots)>1e-8 ? "LOT_CHANGED" : "SEND_REVALIDATION");
+         }
          TC_End(false); gPairState=PAIR_CANCEL; gPairBar=0;
       }
       else{
@@ -595,7 +707,14 @@ void OnTick()
                if(!IsTesting()) GlobalVariablesFlush();
                TC_End(false);
                if(!cleared){ gPairState=PAIR_CHECK; gPairBar=0; }
-               else if(IsTesting() || IsConnected()){ gPairState=PAIR_CANCEL; gPairBar=0; }
+               else if(IsTesting() || IsConnected()){
+                  if(gSkippedBar!=gPairBar){
+                     gSkippedBar=gPairBar;
+                     Print(gLogIdentity,"event=ENTRY_SKIPPED bar=",TimeToString(gPairBar)," reason=",
+                           expired ? "PAIR_DEADLINE" : Ask-Bid>MaxSpreadPips*gPipsPoint ? "SPREAD" : "SEND_REVALIDATION");
+                  }
+                  gPairState=PAIR_CANCEL; gPairBar=0;
+               }
                // 接続断だけなら未送信の予約を維持する。期限は次Tickでも確認する。
             }
             else{
@@ -647,6 +766,7 @@ void OnTick()
          Prices candidate;
          ZeroMemory(candidate);
          double lots=0;
+         gPairReason="HISTORY";
          bool valid=Bars>MathMax(MathMax(En_bars,SL_bars),ATRPeriod+ATRShift)+1;
          if(valid){
             candidate.buy=High[iHighest(NULL,0,MODE_HIGH,En_bars,1)];
@@ -656,24 +776,47 @@ void OnTick()
             valid=PairConditions(candidate,lots,false)==1;
          }
          bool retained=valid && gPairState==PAIR_ACTIVE;
+         bool amendable=retained;
+         bool sameTrigger=false, foundBuy=false, foundSell=false;
          int count=0;
          for(int i=OrdersTotal()-1;i>=0;i--){
-            if(!OrderSelect(i,SELECT_BY_POS)){ retained=false; break; }
+            if(!OrderSelect(i,SELECT_BY_POS)){ retained=false; amendable=false; break; }
             if(!OwnOrder() || OrderType()<OP_BUYLIMIT) continue;
             count++;
-            if(!valid){ retained=false; continue; }
+            if(!valid){ retained=false; amendable=false; continue; }
             bool isBuy=OrderType()==OP_BUYSTOP;
+            if(isBuy && OrderTicket()==gBuyStopTicket) foundBuy=true;
+            else if(OrderType()==OP_SELLSTOP && OrderTicket()==gSellStopTicket) foundSell=true;
+            else amendable=false;
+            if(MathAbs(OrderOpenPrice()-(isBuy ? candidate.buy : candidate.sell))<=Point/10.0) sameTrigger=true;
+            if((!isBuy && OrderType()!=OP_SELLSTOP) || MathAbs(OrderLots()-lots)>1e-8 ||
+               OrderTakeProfit()!=0 || OrderExpiration()!=0) amendable=false;
             if((!isBuy && OrderType()!=OP_SELLSTOP) || MathAbs(OrderLots()-lots)>1e-8 ||
                OrderTakeProfit()!=0 || OrderExpiration()!=0 ||
                MathAbs(OrderOpenPrice()-(isBuy ? candidate.buy : candidate.sell))>Point/10.0 ||
                MathAbs(OrderStopLoss()-(isBuy ? candidate.buySL : candidate.sellSL))>Point/10.0) retained=false;
          }
-         if(!retained || count!=2){
+         if((!retained || count!=2) && amendable && count==2 && foundBuy && foundSell && sameTrigger){
+            gPairPrice=candidate; gPairLots=lots; gPairBar=Time[0];
+            gPairStarted=0; gPairStartedTick=0; gPairState=PAIR_MODIFY;
+         }
+         else if(!retained || count!=2){
+            if(!valid && gSkippedBar!=Time[0]){
+               gSkippedBar=Time[0];
+               Print(gLogIdentity,"event=ENTRY_SKIPPED bar=",TimeToString(Time[0])," reason=",gPairReason);
+            }
+            else if(valid && count>0) Print(gLogIdentity,"event=ENTRY_DEFERRED bar=",TimeToString(Time[0])," reason=OLD_PENDING_CANCEL");
             gPairBar=valid ? Time[0] : 0;
             if(valid){ gPairPrice=candidate; gPairLots=lots; }
             gPairStarted=0; gPairStartedTick=0;
             gPairState=PAIR_CANCEL;
          }
+      }
+      else if(gSkippedBar!=Time[0]){
+         gSkippedBar=Time[0];
+         Print(gLogIdentity,"event=ENTRY_SKIPPED bar=",TimeToString(Time[0]),
+               " reason=",!gSendStateReadable ? "SEND_STATE_UNREADABLE" : !readable ? "ORDER_READ" :
+               gPairState==PAIR_DOUBLE ? "OCO_DOUBLE_FILL" : "SEND_CHECK");
       }
    }
 
