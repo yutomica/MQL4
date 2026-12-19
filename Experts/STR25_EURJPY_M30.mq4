@@ -25,6 +25,7 @@
 #property description "価格チャネル逆指値・EMA120フィルター・ATR追尾。"
 
 #include <Original/TradeControl.mqh>
+#include <Original/TradeRetry.mqh>
 #include <Original/Mail.mqh>
 
 #define MAGIC 2026112125
@@ -71,8 +72,8 @@ bool gTrailRetried=false, gReleasePending=false, gRestorePending=true;
 bool gTrailReadPending=false, gTrailSavePending=false;
 int gInstanceHandle=INVALID_HANDLE;
 int gEntrySide=-1;
-int gEntryAttempts=0;
-uint gFirstSend=0, gLastReject=0, gExpiredAt=0;
+TradeRetry gRetry;
+uint gExpiredAt=0;
 bool gExpiryWait=false, gTCWaitLogged=false, gPendingUnknown=false;
 datetime gPendingExpiry=0, gLastSkipBar=0;
 int gDeleteTicket=0;
@@ -89,7 +90,7 @@ int OnInit()
    gLastBar=0;gLastTick=0;gLastTradeBar=0;gLastExitBar=0;gEntryOpportunityBar=0;gEntryWaitTicket=0;
    gTrailTicket=0;gTrailStop=0;gTrailRetryTime=0;gTrailRetried=false;gTrailReadPending=false;gTrailSavePending=false;
    gEntrySide=-1;gEntryBar=0;gEntryExpiration=0;gReleasePending=false;gRestorePending=true;gStateHealthy=true;gEntryBlocked=false;
-   gEntryAttempts=0;gFirstSend=0;gLastReject=0;gExpiredAt=0;
+   gRetry.Reset();gExpiredAt=0;
    gExpiryWait=false;gTCWaitLogged=false;gPendingUnknown=false;gPendingExpiry=0;
    gLastSkipBar=0;gDeleteTicket=0;gDeleteTime=0;
    gMaxDDMoney=0;gMaxDDPercent=0;
@@ -206,8 +207,8 @@ void OnTick()
    if(newBar || (gEntrySide>=0 && (gEntryBar!=bar || now>=gEntryExpiration || weekendFlat ||
       utcMinute<EntryStartUTC || utcMinute>=EntryEndUTC || utcMinute>=ExitMinuteUTC)))
    {
-      if(gEntrySide>=0) Print(gLogIdentity,"event=ENTRY_SKIPPED reason=SIGNAL_EXPIRED bar=",gEntryBar," attempts=",gEntryAttempts);
-      gEntrySide=-1;gEntryAttempts=0;gTCWaitLogged=false;gEntryOpportunityBar=0;
+      if(gEntrySide>=0) Print(gLogIdentity,"event=ENTRY_SKIPPED reason=SIGNAL_EXPIRED bar=",gEntryBar," attempts=",gRetry.attempts);
+      gEntrySide=-1;gRetry.Reset();gTCWaitLogged=false;gEntryOpportunityBar=0;
       if(newBar) gLastBar=bar;
    }
    int occupied=0;
@@ -465,7 +466,7 @@ void OnTick()
                bool expired=(gPendingExpiry>0 && OrderCloseTime()>=gPendingExpiry);
                if(expired)
                {
-                  gExpiredAt=IsTesting() ? (uint)TimeCurrent() : GetTickCount();
+                  gExpiredAt=TR_Now();
                   gExpiryWait=true;
                   if(OrderCloseTime()>=bar && gLastTradeBar<bar) gEntryOpportunityBar=bar;
                }
@@ -519,7 +520,7 @@ void OnTick()
             gEntryWaitTicket>0 ? "PENDING" : occupied>0 ? "OCCUPIED" : "EXIT_BAR"," ticket=",gEntryWaitTicket);
    if(gEntrySide>=0 && (occupied>0 || gEntryWaitTicket>0 || gLastExitBar>=bar))
    {
-      Print(gLogIdentity,"event=ENTRY_SKIPPED reason=ORDER_CHANGED attempts=",gEntryAttempts);
+      Print(gLogIdentity,"event=ENTRY_SKIPPED reason=ORDER_CHANGED attempts=",gRetry.attempts);
       gEntrySide=-1;
    }
    if(gEntryBlocked || gEntryWaitTicket>0 || occupied>0 || closedThisTick || !seriesReady || !gStateHealthy || weekendFlat ||
@@ -590,21 +591,21 @@ void OnTick()
       gEntrySide=side;gEntryBar=bar;gEntryExpiration=expiration;
       gEntryPrice=entry;gEntryStop=stop;gEntryLots=lots;
    }
-   uint clockNow=IsTesting() ? (uint)TimeCurrent() : GetTickCount();
+   uint clockNow=TR_Now();
    if(gExpiryWait)
    {
-      if((uint)(clockNow-gExpiredAt)<(uint)(IsTesting() ? ENTRY_INTERVAL_MS/1000 : ENTRY_INTERVAL_MS))
+      if((uint)(clockNow-gExpiredAt)<(uint)ENTRY_INTERVAL_MS)
       {
          if(!gTCWaitLogged) Print(gLogIdentity,"event=ENTRY_WAIT reason=EXPIRY interval_ms=",ENTRY_INTERVAL_MS," bar=",bar);
          gTCWaitLogged=true;return;
       }
       gExpiryWait=false;
    }
-   if(gEntryAttempts>0)
+   if(gRetry.attempts>0)
    {
-      if((uint)(clockNow-gFirstSend)>=(uint)(IsTesting() ? 30 : 30000))
-      {Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_TIMEOUT attempts=",gEntryAttempts);gEntrySide=-1;return;}
-      if((uint)(clockNow-gLastReject)<(uint)(IsTesting() ? 5 : 5000)) return;
+      if(gRetry.Expired())
+      {Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_TIMEOUT attempts=",gRetry.attempts);gEntrySide=-1;return;}
+      if(!gRetry.Ready()) return;
    }
    if(!TC_Begin())
    {
@@ -675,7 +676,7 @@ void OnTick()
       TC_End(false);
       Print(gLogIdentity,"event=ENTRY_SKIPPED reason=",Ask-Bid>MaxSpreadPips*pip+Point*1e-6 ? "SPREAD" :
             distance<minDist ? "SL_DISTANCE" : (gEntrySide==OP_BUY ? gEntryPrice-Ask : Bid-gEntryPrice)<minDist ?
-            "ENTRY_DISTANCE" : "SEND_RECHECK"," bid=",Bid," ask=",Ask," entry=",gEntryPrice," stop=",gEntryStop," attempts=",gEntryAttempts);
+            "ENTRY_DISTANCE" : "SEND_RECHECK"," bid=",Bid," ask=",Ask," entry=",gEntryPrice," stop=",gEntryStop," attempts=",gRetry.attempts);
       gEntrySide=-1;return;
    }
    int orderType=(gEntrySide==OP_BUY ? OP_BUYSTOP : OP_SELLSTOP);
@@ -689,34 +690,31 @@ void OnTick()
       }
       GlobalVariablesFlush();
    }
-   clockNow=IsTesting() ? (uint)TimeCurrent() : GetTickCount();
-   if(TimeCurrent()>=gEntryExpiration || (gEntryAttempts>0 && (uint)(clockNow-gFirstSend)>=(uint)(IsTesting() ? 30 : 30000)))
+   if(TimeCurrent()>=gEntryExpiration || (gRetry.attempts>0 && gRetry.Expired()))
    {
       TC_End(false);gEntrySide=-1;
       if(!IsTesting()) {if(!GlobalVariableDel(gEntryPendingKey)) gEntryBlocked=true;GlobalVariablesFlush();}
       Print(gLogIdentity,"event=ENTRY_SKIPPED reason=SEND_DEADLINE");return;
    }
-   if(gEntryAttempts==0) gFirstSend=clockNow;
-   gEntryAttempts++;
+   gRetry.Sent();
    ResetLastError();
    int newTicket=OrderSend(Symbol(),orderType,gEntryLots,gEntryPrice,Slippage,gEntryStop,0,COMMENT,MAGIC,gEntryExpiration,clrNONE);
    int error=GetLastError();
    gReleasePending=!TC_End(true);
-   gEntryBlocked=(newTicket<=0 && (error==0 || error==1 || error==2 || error==6 || error==128));
+   gEntryBlocked=(newTicket<=0 && TR_Uncertain(error));
    if(!IsTesting() && !gEntryBlocked)
    {
       if(!GlobalVariableDel(gEntryPendingKey)) gEntryBlocked=true;
       GlobalVariablesFlush();
    }
    if(gEntryBlocked) Print(gLogIdentity,"event=ENTRY_BLOCKED manual_reconciliation_required=1");
-   if(newTicket<=0 && error==141 && !gEntryBlocked && gEntryAttempts<3 && TimeCurrent()<gEntryExpiration)
+   if(!gEntryBlocked && TimeCurrent()<gEntryExpiration && gRetry.Retry141(newTicket,error))
    {
-      gLastReject=IsTesting() ? (uint)TimeCurrent() : GetTickCount();
-      Print(gLogIdentity,"event=ENTRY_RETRY_WAIT error=141 attempts=",gEntryAttempts," retry_after_seconds=5 bar=",gEntryBar);
+      Print(gLogIdentity,"event=ENTRY_RETRY_WAIT error=141 attempts=",gRetry.attempts," retry_after_seconds=",TR_WAIT_MS/1000," bar=",gEntryBar);
       return;
    }
    gEntrySide=-1;
-   if(newTicket<=0) {Print(gLogIdentity,"event=ENTRY_FAILED error=",error," attempts=",gEntryAttempts," retry=none");return;}
+   if(newTicket<=0) {Print(gLogIdentity,"event=ENTRY_FAILED error=",error," attempts=",gRetry.attempts," retry=none");return;}
    gEntryWaitTicket=newTicket;gPendingExpiry=gEntryExpiration;
-   Print(gLogIdentity,"event=ENTRY_OK ticket=",newTicket," attempts=",gEntryAttempts," side=",orderType==OP_BUYSTOP ? "BUYSTOP" : "SELLSTOP"," lots=",DoubleToString(gEntryLots,8));
+   Print(gLogIdentity,"event=ENTRY_OK ticket=",newTicket," attempts=",gRetry.attempts," side=",orderType==OP_BUYSTOP ? "BUYSTOP" : "SELLSTOP"," lots=",DoubleToString(gEntryLots,8));
 }

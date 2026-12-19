@@ -40,6 +40,7 @@
 
 #include <Original/Mail.mqh>
 #include <Original/TradeControl.mqh>
+#include <Original/TradeRetry.mqh>
 
 #define MAGIC 20260926
 #define COMMENT "STR03_USDJPY_M30"
@@ -92,6 +93,9 @@ int lastTokyoSellPartialDate = 0;
 int blockedBuyDate = 0;
 int blockedSellDate = 0;
 datetime nextEntryAttempt = 0;
+TradeRetry gRetry;
+int retryDate=0;
+bool retrySell=false, retry141Pending=false;
 int partialBaseDate = 0;
 double partialBaseLots = 0;
 int splitStopDate = 0;
@@ -411,6 +415,7 @@ uint gLastQuoteReceived=0;
 
 int OnInit()
 {
+   gRetry.Reset(); retryDate=0; retry141Pending=false;
 
    // Chart and session distinguish parallel charts and subsequent initializations.
    gLogIdentity = "ea=" + COMMENT + " symbol=" + Symbol() +
@@ -1455,7 +1460,13 @@ void OpenTokyoPosition(const datetime now, const double tick,
 {
    // 成否不明・恒久エラーの同日同方向再送を止め、一時エラーの連発を抑える。
    if(!gRestoreReady || gLegacyStateUncertain || gSendNumber>0) return;
-   if((tokyoSellWindow ? blockedSellDate : blockedBuyDate) == tokyoDate ||
+   if(retryDate!=tokyoDate || retrySell!=tokyoSellWindow)
+   {
+      gRetry.Reset(); retryDate=tokyoDate; retrySell=tokyoSellWindow; retry141Pending=false;
+   }
+   // 141の再送は既存の当日・同方向の予約を保持する。再起動時はブロックを優先。
+   if(retry141Pending && !gRetry.Ready()) return;
+   if((!retry141Pending && (tokyoSellWindow ? blockedSellDate : blockedBuyDate) == tokyoDate) ||
       TimeCurrent() < nextEntryAttempt) return;
    if(gReleasePending || (!IsTesting() && !IsConnected()) || !TC_Begin()) return;
    // 取得後に注文一覧と指定分を再確認する。待機中は日次の発注印を進めない。
@@ -1576,24 +1587,36 @@ void OpenTokyoPosition(const datetime now, const double tick,
       currentDate==tokyoDate && currentMinute==(tokyoSellWindow ? 595 : TokyoEntryMinute) && Bid>0 && Ask>=Bid && stop>0 &&
       (long)MathRound(Ask/Point)-(long)MathRound(Bid/Point)<=maxSpreadPoints &&
       (side==OP_BUY ? Bid-stop : stop-Ask)>=MarketInfo(Symbol(),MODE_STOPLEVEL)*Point+tick;
-   if(!sendValid) { gSendCancelPending=true; FinishSendRecord(); TC_End(false); return; }
+   if(!sendValid || (retry141Pending && !gRetry.Ready())) { gSendCancelPending=true; FinishSendRecord(); TC_End(false); return; }
+   bool retrying141=retry141Pending;
+   retry141Pending=false;
+   gRetry.Sent();
    ResetLastError();
    int ticket = OrderSend(Symbol(), side, FixedLots, entry, Slippage, stop, 0,
                           "R"+DoubleToString(gSendNumber,0)+"|"+COMMENT, MAGIC, 0, clrNONE);
    int error = GetLastError();
    gReleasePending = !TC_End(true);
    gSendKnownTicket=ticket;
-   bool unknown=ticket<0 && (error==0 || error==1 || error==2 || error==6 || error==128);
+   bool unknown=ticket<0 && TR_Uncertain(error);
    gSendFinished=!unknown;
    if(ticket>0 && !IsTesting()) GlobalVariableSet(SendRecordKey()+".k",ticket);
-   if(!unknown) FinishSendRecord();
+   bool saved=!unknown && FinishSendRecord();
    if(ticket < 0)
    {
       Print(gLogIdentity, "event=ENTRY_FAILED message=", "Entry failed error=", error);
-      // 未約定が明確な一時エラーだけ、1秒後以降のティックで再試行する。
+      if(!saved) return;
+      if(gRetry.Retry141(ticket,error))
+      {
+         retry141Pending=true;
+         Print(gLogIdentity,"event=ENTRY_RETRY_WAIT error=141 attempts=",gRetry.attempts);
+         return;
+      }
+      // 141の限定再送後は別エラーで通常の再試行へ戻さず、当日の予約を保持する。
+      if(retrying141) return;
+      // 141以外の既存の一時エラーは指定分内の1秒間隔を維持する。
       // 128(timeout)等の成否不明と恒久エラーは、当日の同方向を保留したままにする。
       if(error == 4 || error == 8 || error == 129 || error == 135 ||
-         error == 136 || error == 137 || error == 138 || error == 141 || error == 146)
+         error == 136 || error == 137 || error == 138 || error == 146)
       {
          nextEntryAttempt = TimeCurrent() + 1;
          if(!IsTesting())

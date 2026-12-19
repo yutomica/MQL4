@@ -8,14 +8,15 @@
 - En:
   USDJPYのM15確定足を使用し、ロンドン平日のRangeStartLondonからRangeBars本の高安を固定する（初期値08:00～08:45の4本、祝日判定なし）。
   レンジ終端からEntryWindowBars本の間に開始した確定足が高値超または安値未満で終えた最初の場面で、次新バーに買い/売り。先行突破がある場合は後続バーから発注しない。
-  1ロンドン日につき発注試行は最大1回。失敗を含め再試行せず、発注前に日次予約を永続化する。
+  1ロンドン日につき新規候補は最大1件。初回発注前に日次予約を永続化する。
+  141で拒否された同じ候補のみ、同一足・取引時間内、初回から30秒未満、拒否から5秒以上で最大2回再送する。
   ロンドン夏時間は3月最終日曜01:00UTCから10月最終日曜01:00UTCの直前までUTC+1。TradeStartTimeより前の新規注文は抑止する。
 - Ex:
   買いはBuyHoldBars本（初期値48本）、売りはHoldBars本（初期値32本）のM15経過で決済する。BuyHoldBars=0は買いもHoldBarsを使う。
   ロンドン日付変更、または金曜FridayExitUTC以降（初期値UTC20:00）も決済する。
   決済要求をチケット別に保持し、失敗後は5秒以上空けて再試行する。
 - 注文制御:
-  TradeControlで他EAと送信権・2秒間隔を共有する。未送信の新規候補は同じM15バー内だけ保持し、SL・ロットを変えずに再確認する。
+  TradeControlで他EAと送信権・2秒間隔を共有する。同一の新規候補は同じM15バー内だけ保持し、SL・ロットを変えずに再確認する。
 - SL/TP:
   確定ATRTimeframe足のATR(ATRPeriod)を使う（初期値H1・14期間）。SLは反対レンジ端から0.1ATR外側を基準とし、
   発注価格からの距離をRangeStopFloorATR～StopATR倍の範囲に収める（初期値1.0～1.5倍）。売りのレンジ端には発注時スプレッドを加算する。
@@ -31,6 +32,7 @@
 #property description "ロンドン始値レンジ突破。M15確定足・H1 ATR・日次1回。"
 
 #include <Original/TradeControl.mqh>
+#include <Original/TradeRetry.mqh>
 #include <Original/Mail.mqh>
 
 #define MAGIC 20261004
@@ -69,6 +71,8 @@ long gLastTradeDay = -1;
 bool gEntryReady = false, gStateHealthy = true;
 bool gRestorePending = true;
 // 注文待ちは発注試行に数えない。シグナルの方向・SL・数量は予約時のまま保持する。
+TradeRetry gRetry;
+double gEntryBoundary=0;
 int gEntrySide = -1;
 datetime gEntryBar = 0;
 double gEntryStop = 0, gEntryLots = 0, gEntryATR = 0;
@@ -94,6 +98,7 @@ uint gLastQuoteReceived=0;
 
 int OnInit()
 {
+   gRetry.Reset();
    // USDJPY・M15専用。シグナル条件、時刻、リスク設定の有効範囲を確認する
    gLogIdentity="ea="+COMMENT+" ";
    // 再初期化で未送信候補を引き継がない。現在銘柄の確定足から改めて判定する。
@@ -384,16 +389,21 @@ void OnTick()
    }
    gStateHealthy=scanHealthy; // 全走査が完了した状態だけで復旧を確定する。
    // 未送信の候補は次のM15バーへ持ち越さない。決済・日次・時間条件も毎Tick確認する。
-   if(gEntryBar!=bar) gEntrySide=-1;
+   if(gEntryBar!=bar && gEntrySide>=0)
+   {
+      if(gRetry.attempts>0) Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_EXPIRED attempts=",gRetry.attempts);
+      gEntrySide=-1;
+   }
    if(!gDayStateReadable && !IsTesting())
    {
       double savedDay=0;
       if(GlobalVariableGet(gTradeDayKey,savedDay) && MathIsValidNumber(savedDay) && savedDay==MathFloor(savedDay))
       { gLastTradeDay=(long)MathMax(gLastTradeDay,(long)savedDay); gDayStateReadable=true; }
    }
+   // 141の再送だけが自身の予約を引き継ぐ。予約は失敗・期限切れでも消費済み。
+   bool retry=(gEntrySide>=0 && gRetry.attempts>0 && gLastTradeDay==londonDay && gLastTradeBar==bar);
    if(occupied || closedThisTick || gRestorePending || !gStateHealthy || !gDayStateReadable || gDayRepairPending ||
-      now<TradeStartTime || weekendFlat || !londonBusinessDay || gLastTradeDay>=londonDay ||
-      gLastTradeBar>=bar || gLastExitBar>=bar)
+      now<TradeStartTime || weekendFlat || !londonBusinessDay || (!retry && (gLastTradeDay>=londonDay || gLastTradeBar>=bar)) || gLastExitBar>=bar)
    {gEntrySide=-1;return;}
    if(gEntrySide<0)
    {
@@ -489,9 +499,18 @@ void OnTick()
       int marginError=GetLastError();
       if(marginError!=0 || freeAfter<0.3*capital) return;
       gEntrySide=side;gEntryBar=bar;gEntryStop=stop;gEntryLots=lots;gEntryATR=atr;
+      gEntryBoundary=(side==OP_BUY ? rangeHigh : rangeLow);gRetry.Reset();
    }
 
-   // 同じTickで権利が取れれば従来と同時に送信。待機しても日次予約はまだ消費しない。
+   if(gRetry.attempts>0)
+   {
+      if(gRetry.Expired())
+      {Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_TIMEOUT attempts=",gRetry.attempts);gEntrySide=-1;return;}
+      if(gTimerEvent) return; // 再送は新しい気配の到着時だけ行う。
+      if((gEntrySide==OP_BUY ? Bid<=gEntryBoundary : Bid>=gEntryBoundary))
+      {Print(gLogIdentity,"event=ENTRY_SKIPPED reason=BREAKOUT_LOST attempts=",gRetry.attempts);gEntrySide=-1;return;}
+      if(!gRetry.Ready()) return;
+   }
    if(!quoteFresh || gReleasePending || (!IsTesting() && !IsConnected()) || !TC_Begin()) return;
    // 権利取得後に自分の注文と決済履歴を再確認し、重複発注・決済バーの再入場を防ぐ。
    for(int pool=0;pool<2;pool++)
@@ -507,7 +526,7 @@ void OnTick()
       }
    }
    // 約定結果不明のタイムアウトでも二重発注しないよう、送信前にロンドン日付を消費・保存する
-   if(!IsTesting())
+   if(!IsTesting() && !retry)
    {
       ResetLastError();
       if(GlobalVariableSet(gTradeDayKey, (double)londonDay) == 0)
@@ -552,8 +571,9 @@ void OnTick()
    }
    if(invalid)
    {
-      // APIは未呼出しなので日次予約を元へ戻す。復元失敗時は新規発注を停止する。
-      if(!IsTesting())
+      // 初回の未送信時だけ日次予約を戻す。
+      if(retry) Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_VALIDATION attempts=",gRetry.attempts);
+      if(!IsTesting() && !retry)
       {
          ResetLastError();
          if(GlobalVariableSet(gTradeDayKey,(double)gLastTradeDay)==0)
@@ -562,12 +582,23 @@ void OnTick()
       }
       TC_End(false);gEntrySide=-1;return;
    }
+   if(gRetry.attempts>0 && (gRetry.Expired() ||
+      TimeCurrent()>=gEntryBar+PeriodSeconds(SignalTimeframe) || (gEntrySide==OP_BUY ? Bid<=gEntryBoundary : Bid>=gEntryBoundary)))
+   {
+      TC_End(false);gEntrySide=-1;Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_EXPIRED");return;
+   }
    gLastTradeBar=bar;gLastTradeDay=londonDay;
+   gRetry.Sent();
    ResetLastError();
-   // SLを同時指定して成行発注する。固定TP・追尾は使わず、失敗時も当日は再発注しない
    int newTicket=OrderSend(Symbol(),gEntrySide,gEntryLots,entry,Slippage,gEntryStop,0,COMMENT,MAGIC,0,clrNONE);
    int error=GetLastError();
    gReleasePending=!TC_End(true);
-   gEntrySide=-1; // 成否・タイムアウトを問わず当日の新規発注はここで終了する。
+   if(gRetry.Retry141(newTicket,error))
+   {
+      Print(gLogIdentity,"event=ENTRY_RETRY_WAIT error=141 attempts=",gRetry.attempts," retry_after_seconds=",TR_WAIT_MS/1000," bar=",gEntryBar);
+      return;
+   }
+   if(gRetry.attempts>1) Print(gLogIdentity,"event=ENTRY_RETRY_RESULT attempts=",gRetry.attempts," ticket=",newTicket," error=",error);
+   gEntrySide=-1;
    if(newTicket <= 0){Print(gLogIdentity,"event=ENTRY_FAILED error=",error," message=no further entry attempt on this London day");return;}
 }

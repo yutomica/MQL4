@@ -1,0 +1,105 @@
+﻿; STR06_USDJPY_H1: plateau探索用の提案範囲（未実行・最適値ではない）
+; 期間: 2021.01.01-2024.12.31（終了日を含む）、6か月 x 8区間。
+; 6か月はH1の取引数と相場局面差を両立する初期分割案。十分な件数は実測で確認する。
+; Every tick、USDJPY、H1。180組/区間、合計1,440 pass。
+; 仮説: EMA120方向のチャネル突破後の継続を、終値極値からのATR追尾で収益化する。
+; STR01と同系統の順張り要素がある。分散効果は実際の損益系列で確認する。
+; ChannelBars: 8-40本、8本刻み。短期の突破から約2営業日の突破までを比較する。
+; StopATR: 2-4、1.0刻み。初期SLの許容変動幅とリスク換算ロットの影響を比較する。
+; TrailATR: 1-3、1.0刻み。追尾の早さと利益の伸ばし方を比較する。
+; HoldBars: 12-48本、12本刻み。短期継続から約2営業日までの保有上限を比較する。
+; TrailATRとStopATRの大小に制約は置かない。追尾SLは初期SLを悪化させない。
+; 原本の中心値: ChannelBars=16 / StopATR=3 / TrailATR=2 / HoldBars=24。
+; ATRPeriod14とEMA120は固定し、時刻・リスク・コスト設定を収益最大化の探索軸にしない。
+; plateau: 単一の最大利益点ではなく、各軸の隣接点でも期待利得・PF・DDが急変しない領域。
+; 初回は粗い格子で安定領域の候補を探す。plateau確定には候補周辺の中間値を追加確認する。
+; 同時に8区間の利益偏在と取引数を確認する。取引僅少の平坦領域をplateauと扱わない。
+; StopATRはロットも変えるため、純利益だけでなく期待利得・PF・DDを併読する。
+; HoldBarsは週末決済、TrailATRは初期SLで制約されるため、使われない軸の平坦さに注意する。
+; 全探索と集計CSVはOptimization.pyが担当。結果による最適値/plateauの判定は未実施。
+; 同じMagic 2026100406のSTR06と本EAを同じ銘柄で同時稼働させない。
+; MaxSpreadPipsは予約発注時のみの上限。約定時spreadやギャップ損失の上限ではない。
+; Slippageはpoints単位で成行決済に使用。逆指値約定の滑りを制限する値ではない。
+; サーバー時刻は冬UTC+2/夏UTC+3（米国DST）を前提とする。
+; 1足の予約期限を拒否するサーバーでは発注失敗となる（元仕様を保持）。
+; EA停止時にも未約定注文は期限まで残る（元仕様を保持）。
+; testerの実際のspread/初期証拠金/通貨/レバレッジは本setでは指定できない。
+; 現行Optimization.pyもこれらを強制指定しないため、MT4のテスター設定を使用する。
+; 参照: https://www.metatrader4.com/en/trading-platform/help/autotrading/tester/tester_parameters
+; 参照: https://book.mql4.com/trading/ordersend
+TradeSymbol=USDJPY
+SignalTimeframe=60
+SignalTimeframe,F=0
+SignalTimeframe,1=60
+SignalTimeframe,2=0
+SignalTimeframe,3=60
+ATRPeriod=14
+ATRPeriod,F=0
+ATRPeriod,1=14
+ATRPeriod,2=0
+ATRPeriod,3=14
+ChannelBars=16
+ChannelBars,F=1
+ChannelBars,1=8
+ChannelBars,2=8
+ChannelBars,3=40
+StopATR=3.0
+StopATR,F=1
+StopATR,1=2.0
+StopATR,2=1.0
+StopATR,3=4.0
+TrailATR=2.0
+TrailATR,F=1
+TrailATR,1=1.0
+TrailATR,2=1.0
+TrailATR,3=3.0
+EntryStartUTC=60
+EntryStartUTC,F=0
+EntryStartUTC,1=60
+EntryStartUTC,2=0
+EntryStartUTC,3=60
+EntryEndUTC=1200
+EntryEndUTC,F=0
+EntryEndUTC,1=1200
+EntryEndUTC,2=0
+EntryEndUTC,3=1200
+ExitMinuteUTC=-1
+ExitMinuteUTC,F=0
+ExitMinuteUTC,1=-1
+ExitMinuteUTC,2=0
+ExitMinuteUTC,3=-1
+HoldBars=24
+HoldBars,F=1
+HoldBars,1=12
+HoldBars,2=12
+HoldBars,3=48
+EntryRiskPercent=0.25
+EntryRiskPercent,F=0
+EntryRiskPercent,1=0.25
+EntryRiskPercent,2=0
+EntryRiskPercent,3=0.25
+MaxSpreadPips=2.0
+MaxSpreadPips,F=0
+MaxSpreadPips,1=2.0
+MaxSpreadPips,2=0
+MaxSpreadPips,3=2.0
+Slippage=20
+Slippage,F=0
+Slippage,1=20
+Slippage,2=0
+Slippage,3=20
+BrokerWinterUTCOffset=2
+BrokerWinterUTCOffset,F=0
+BrokerWinterUTCOffset,1=2
+BrokerWinterUTCOffset,2=0
+BrokerWinterUTCOffset,3=2
+BrokerSummerUTCOffset=3
+BrokerSummerUTCOffset,F=0
+BrokerSummerUTCOffset,1=3
+BrokerSummerUTCOffset,2=0
+BrokerSummerUTCOffset,3=3
+UseUSDST=true
+UseUSDST,F=0
+UseUSDST,1=true
+UseUSDST,2=0
+UseUSDST,3=true

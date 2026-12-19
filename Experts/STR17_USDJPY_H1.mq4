@@ -11,8 +11,9 @@
   直近の確定足RangeBars本の最高値・最安値を基準とし、Bidが最高値以上になれば買い、最安値以下になれば売る。
   最初に到達した方向へ成行注文する（買いはAsk、売りはBid）。価格が飛び越えた場合も対象。
   新規注文は月～金のUTC午前0時からの経過分がEntryStartUTC以上EntryEndUTC未満、かつTradeStartTime（サーバー時刻）以降に限る。
-  1日の新規発注回数に上限を設けない。最初の到達でその足の機会を使い切り、見送り・発注失敗でも同じ足では入り直さない。
-  注文の順番待ちだけは同じSignalTimeframeの足・取引時間内で継続し、発注時の価格と資金でSL・TP・ロットを計算する。
+  1日の新規発注回数に上限を設けない。最初の到達でその足の機会を使い切り、同じ足で別の候補は作らない。
+  141で拒否された同じ候補のみ、同一足・取引時間内、初回から30秒未満、拒否から5秒以上で最大2回再送する。
+  注文の順番待ちと再送は同じSignalTimeframeの足・取引時間内で継続し、発注時の価格と資金でSL・TP・ロットを計算する。
   発注結果が不明な場合は日付や足の更新では解除せず、新規発注を停止する。実運用では停止印を保存し、注文結果の確認・停止印の解除・EA再初期化まで停止を継続する。既存建玉の決済は継続する。
   スプレッドがMaxSpreadPips（pips）を超える場合など、発注条件を満たさなければ見送る。
   足の開始時に保有中、同じ足で決済済み、または価格データ不足なら、その足では待機しない。
@@ -38,6 +39,7 @@
 #property description "H1圧縮レンジ・仮想OCO成行・固定TR平均ATR。"
 
 #include <Original/TradeControl.mqh>
+#include <Original/TradeRetry.mqh>
 #include <Original/Mail.mqh>
 
 #define MAGIC 2026101717
@@ -85,6 +87,7 @@ uint gExitRetryTimes[];
 bool gExitRetried[];
 bool gReleasePending=false, gRestorePending=true;
 int gInstanceHandle=INVALID_HANDLE;
+TradeRetry gRetry;
 int gEntrySide=-1;
 datetime gEntryBar=0;
 long gEntryDay=-1;
@@ -93,6 +96,7 @@ double gEntryStop=0, gEntryTarget=0, gEntryLots=0, gEntryATR=0;
 //+------------------------------------------------------------------+
 int OnInit()
 {
+   gRetry.Reset();
    gLastBar=0;gLastTick=0;gLastExitBar=0;
    gArmedBar=0;gEntrySide=-1;gEntryBar=0;gEntryDay=-1;gStateHealthy=true;gRestorePending=true;gReleasePending=false;
    gMaxDDMoney=0;gMaxDDPercent=0;
@@ -209,9 +213,13 @@ void OnTick()
                      iTime(Symbol(),SignalTimeframe,requiredBars-1)>0);
    // 新H1初tickを消費し、その時点で系列不足なら途中から有効化しない。
    bool newBar=(bar>0 && bar!=gLastBar);
-   if(newBar){gLastBar=bar;gArmedBar=0;gEntrySide=-1;}
+   if(newBar){gLastBar=bar;gArmedBar=0;}
    if(gEntrySide>=0 && (gEntryBar!=bar || now>=gEntryBar+PeriodSeconds(SignalTimeframe) || utcDay!=gEntryDay ||
-      weekendFlat || utcMinute<EntryStartUTC || utcMinute>=EntryEndUTC)) gEntrySide=-1;
+      weekendFlat || utcMinute<EntryStartUTC || utcMinute>=EntryEndUTC))
+   {
+      if(gRetry.attempts>0) Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_EXPIRED attempts=",gRetry.attempts);
+      gEntrySide=-1;
+   }
    // 復元・新規判定より先に既存建玉の決済を処理する。
    bool occupied=false,closedThisTick=false;
    for(int i=OrdersTotal()-1;i>=0;i--)
@@ -391,9 +399,16 @@ void OnTick()
       if(marginError!=0 || freeAfter<0.3*capital)
       {Print(gLogIdentity,"event=ENTRY_SKIPPED reason=margin error=",marginError," utc_day=",utcDay);return;}
       gEntrySide=side;gEntryBar=signalBar;gEntryDay=utcDay;
-      gEntryStop=stop;gEntryTarget=target;gEntryLots=lots;gEntryATR=signalATR;
+      gEntryStop=stop;gEntryTarget=target;gEntryLots=lots;gEntryATR=signalATR;gRetry.Reset();
    }
-   // 未送信の待機だけは同じSignalTimeframeの足・UTC日内で保持する。
+   if(gRetry.attempts>0)
+   {
+      if(gRetry.Expired())
+      {Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_TIMEOUT attempts=",gRetry.attempts);gEntrySide=-1;return;}
+      if((gEntrySide==OP_BUY ? Bid<gArmedUpper : Bid>gArmedLower))
+      {Print(gLogIdentity,"event=ENTRY_SKIPPED reason=BREAKOUT_LOST attempts=",gRetry.attempts);gEntrySide=-1;return;}
+      if(!gRetry.Ready()) return;
+   }
    if(!TC_Begin()) return;
    bool invalid=false;
    for(int pool=0;pool<2;pool++)
@@ -431,7 +446,7 @@ void OnTick()
       !MathIsValidNumber(gEntryATR) || gEntryATR<=0);
    if(!invalid)
    {
-      // 初回の方向・ATRを維持し、TC取得後に実際の送信気配と現在資本で一度だけ再計算する。
+      // 初回の方向・ATRを維持し、TC取得後に各送信時の気配と現在資本で再計算する。
       gEntryStop=entry+(gEntrySide==OP_BUY ? -StopATR : StopATR)*gEntryATR;
       gEntryTarget=0;
       if(TakeProfitATR>0) gEntryTarget=entry+(gEntrySide==OP_BUY ? TakeProfitATR : -TakeProfitATR)*gEntryATR;
@@ -474,12 +489,20 @@ void OnTick()
       {TC_End(false);gEntrySide=-1;Print(gLogIdentity,"event=ENTRY_PENDING_SAVE_FAILED error=",GetLastError());return;}
       GlobalVariablesFlush();
    }
+   if(gRetry.attempts>0 && (gRetry.Expired() ||
+      TimeCurrent()>=gEntryBar+PeriodSeconds(SignalTimeframe) || (TimeCurrent()-utcOffset*3600)%86400>=EntryEndUTC*60 ||
+      (TimeDayOfWeek(sendUTC)==5 && (TimeCurrent()-utcOffset*3600)%86400>=FridayExitUTC*60) ||
+      (gEntrySide==OP_BUY ? Bid<gArmedUpper : Bid>gArmedLower)))
+   {
+      if(!IsTesting()) {if(!GlobalVariableDel(gEntryPendingKey)) gEntryUncertain=true;GlobalVariablesFlush();}
+      TC_End(false);gEntrySide=-1;Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_EXPIRED");return;
+   }
+   gRetry.Sent();
    ResetLastError();
    int newTicket=OrderSend(Symbol(),gEntrySide,gEntryLots,entry,Slippage,gEntryStop,gEntryTarget,COMMENT,MAGIC,0,clrNONE);
    int error=GetLastError();
    gReleasePending=!TC_End(true);
-   gEntrySide=-1; // API実行後は失敗・結果不明を含め、同じ候補を再送しない。
-   gEntryUncertain=(newTicket<=0 && (error==0 || error==1 || error==2 || error==6 || error==128));
+   gEntryUncertain=(newTicket<=0 && TR_Uncertain(error));
    if(!IsTesting() && !gEntryUncertain)
    {
       if(!GlobalVariableDel(gEntryPendingKey)) gEntryUncertain=true;
@@ -487,6 +510,13 @@ void OnTick()
    }
    if(gEntryUncertain) Print(gLogIdentity,"event=ENTRY_UNCERTAIN_BLOCKED error=",error," key=",gEntryPendingKey,
       " action=verify_order_result_before_clearing_marker_and_reinitializing");
+   if(!gEntryUncertain && gRetry.Retry141(newTicket,error))
+   {
+      Print(gLogIdentity,"event=ENTRY_RETRY_WAIT error=141 attempts=",gRetry.attempts," retry_after_seconds=",TR_WAIT_MS/1000," bar=",gEntryBar);
+      return;
+   }
+   if(gRetry.attempts>1) Print(gLogIdentity,"event=ENTRY_RETRY_RESULT attempts=",gRetry.attempts," ticket=",newTicket," error=",error);
+   gEntrySide=-1;
    if(newTicket<=0)
    {Print(gLogIdentity,"event=ENTRY_FAILED error=",error," message=no further entry attempt on this signal bar");return;}
    Print(gLogIdentity,"event=ENTRY_OK ticket=",newTicket," lots=",DoubleToString(gEntryLots,8),

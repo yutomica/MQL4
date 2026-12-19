@@ -31,6 +31,7 @@
 #include <Original/RiskManagement.mqh>
 #include <Original/Mail.mqh>
 #include <Original/TradeControl.mqh>
+#include <Original/TradeRetry.mqh>
 
 #define MAGIC 20260912
 #define COMMENT "STR01_USDJPY_H1"
@@ -67,6 +68,7 @@ Prices gPairPrice;
 double gPairLots=0;
 string gPairReason="";
 datetime gSkippedBar=0;
+TradeRetry gRetry;
 datetime gPairBar=0, gPairStarted=0;
 uint gPairStartedTick=0; // 期限は予約時でなく最初のOrderSendから数える。
 
@@ -239,7 +241,7 @@ int OnInit()
    }
    gPipsPoint=Point*((Digits==3 || Digits==5) ? 10.0 : 1.0);
    gStartedTime=TimeCurrent(); gStartedTick=GetTickCount();
-   gPreviousBar=0; gPairBar=0; gPairStarted=0; gPairStartedTick=0;
+   gPreviousBar=0; gPairBar=0; gPairStarted=0; gPairStartedTick=0; gRetry.Reset();
    gBuyStopTicket=-1; gSellStopTicket=-1; gPairState=PAIR_CANCEL;
    gTimeCursor=-1; gHalfCursor=0; gTrailCursor=-1; gReleasePending=false;
    ArrayResize(gHalfRecords,0); ArrayResize(gEntryMailTickets,0);
@@ -540,7 +542,7 @@ void OnTick()
       gPairState=PAIR_DOUBLE; gPairBar=0;
    }
    else if(readable){
-      bool expired=gPairBar>0 && (iTime(NULL,PERIOD_H1,0)!=gPairBar ||
+      bool expired=gPairBar>0 && (gRetry.Expired() || iTime(NULL,PERIOD_H1,0)!=gPairBar ||
                    (gPairStarted>0 && (IsTesting() ? TimeCurrent()-gPairStarted>(int)MyOrderWaitingTime :
                     (uint)(GetTickCount()-gPairStartedTick)>MyOrderWaitingTime*1000)));
       if(buy>=2 || sell>=2 || expired || gPairState==PAIR_DOUBLE ||
@@ -662,7 +664,7 @@ void OnTick()
 
    // ③ 前Tickからの予約だけを送る。順番待ちでは予約や5秒期限を作り直さない。
    if(gSendStateReadable && quoteFresh && readable && startupReady && !called && !gReleasePending &&
-      (gPairState==PAIR_BUY || gPairState==PAIR_SELL) && TC_Begin()){
+      (gPairState==PAIR_BUY || gPairState==PAIR_SELL) && gRetry.Ready() && TC_Begin()){
       double lots=0;
       int valid=PairConditions(gPairPrice,lots,true);
       int leg=0;
@@ -670,7 +672,7 @@ void OnTick()
       RefreshRates();
       double tick=MarketInfo(Symbol(),MODE_TICKSIZE);
       double minimum=tick>0 ? MathMax(1.0,MathCeil(MarketInfo(Symbol(),MODE_STOPLEVEL)*Point/tick))*tick : 0;
-      bool expired=iTime(NULL,PERIOD_H1,0)!=gPairBar || (gPairStarted>0 && (IsTesting() ?
+      bool expired=gRetry.Expired() || iTime(NULL,PERIOD_H1,0)!=gPairBar || (gPairStarted>0 && (IsTesting() ?
          TimeCurrent()-gPairStarted>(int)MyOrderWaitingTime : (uint)(GetTickCount()-gPairStartedTick)>MyOrderWaitingTime*1000));
       if(valid<0 || !legReadable){ TC_End(false); }
       else if(valid==0 || MathAbs(lots-gPairLots)>1e-8 || expired ||
@@ -697,7 +699,7 @@ void OnTick()
             // 保存中の価格変化・片側約定・期限切れも、実API直前に確認する。
             legReadable=TicketState(gBuyStopTicket,leg);
             RefreshRates();
-            expired=iTime(NULL,PERIOD_H1,0)!=gPairBar || (gPairStarted>0 && (IsTesting() ?
+            expired=gRetry.Expired() || iTime(NULL,PERIOD_H1,0)!=gPairBar || (gPairStarted>0 && (IsTesting() ?
                TimeCurrent()-gPairStarted>(int)MyOrderWaitingTime : (uint)(GetTickCount()-gPairStartedTick)>MyOrderWaitingTime*1000));
             if((!IsTesting() && !IsConnected()) || !legReadable || (type==OP_SELLSTOP && leg!=1) || expired || Ask<=Bid ||
                Ask-Bid>MaxSpreadPips*gPipsPoint || gPairPrice.buy-Ask<minimum || Bid-gPairPrice.sell<minimum){
@@ -720,6 +722,7 @@ void OnTick()
             else{
                if(gPairStarted==0){ gPairStarted=TimeCurrent(); gPairStartedTick=GetTickCount(); }
                if(!CommitSendRecord()) { TC_End(false); gPairState=PAIR_CHECK; return; }
+               gRetry.Sent();
                ResetLastError();
                int ticket=OrderSend(Symbol(),type,gPairLots,type==OP_BUYSTOP ? gPairPrice.buy : gPairPrice.sell,
                                    Slippage,type==OP_BUYSTOP ? gPairPrice.buySL : gPairPrice.sellSL,0,
@@ -727,8 +730,7 @@ void OnTick()
                int error=GetLastError();
                gReleasePending=!TC_End(true); called=true;
                Print(gLogIdentity,"event=TRADE_REQUEST_DONE action=SEND ticket=",ticket," error=",error," success=",ticket>0);
-               bool unknown=ticket<=0 && (error==0 || error==ERR_NO_RESULT || error==ERR_COMMON_ERROR ||
-                                          error==ERR_NO_CONNECTION || error==ERR_TRADE_TIMEOUT);
+               bool unknown=ticket<=0 && TR_Uncertain(error);
                gSendKnownTicket=ticket; gSendFinished=!unknown;
                if(ticket>0 && !IsTesting()) GlobalVariableSet(SendRecordKey()+".k",ticket);
                bool saved=false;
@@ -741,6 +743,7 @@ void OnTick()
                else { gPairState=PAIR_CHECK; gPairBar=0; }
                if(!IsTesting()) GlobalVariablesFlush();
                if(ticket>0){
+                  gRetry.Reset(); // 次の脚は別要求。ペア全体の設置期限は維持する。
                   if(type==OP_BUYSTOP) gBuyStopTicket=ticket; else gSellStopTicket=ticket;
                   if(saved){
                      gPairState=type==OP_BUYSTOP ? PAIR_SELL : PAIR_ACTIVE;
@@ -749,7 +752,17 @@ void OnTick()
                   int size=ArraySize(gEntryMailTickets);
                   if(ArrayResize(gEntryMailTickets,size+1)==size+1) gEntryMailTickets[size]=ticket;
                }
-               else if(!unknown && saved && error!=ERR_TOO_FREQUENT_REQUESTS && error!=141){
+               else if(saved && gRetry.Retry141(ticket,error)){
+                  // 待機後に残りの脚を設置する余裕がなければ、片脚を残さず取消へ進む。
+                  uint elapsed=IsTesting() ? (uint)((TimeCurrent()-gPairStarted)*1000) : (uint)(GetTickCount()-gPairStartedTick);
+                  uint required=TR_WAIT_MS+(type==OP_BUYSTOP ? TRADE_INTERVAL_MS : 0);
+                  if(elapsed+required>MyOrderWaitingTime*1000){
+                     Print(gLogIdentity,"event=ENTRY_SKIPPED reason=PAIR_DEADLINE error=141");
+                     gPairState=PAIR_CANCEL; gPairBar=0;
+                  }
+                  else Print(gLogIdentity,"event=ENTRY_RETRY_WAIT error=141 attempts=",gRetry.attempts);
+               }
+               else if(!unknown && saved && (error!=ERR_TOO_FREQUENT_REQUESTS || gRetry.Expired())){
                   gPairState=PAIR_CANCEL; gPairBar=0;
                }
             }
@@ -798,7 +811,7 @@ void OnTick()
          }
          if((!retained || count!=2) && amendable && count==2 && foundBuy && foundSell && sameTrigger){
             gPairPrice=candidate; gPairLots=lots; gPairBar=Time[0];
-            gPairStarted=0; gPairStartedTick=0; gPairState=PAIR_MODIFY;
+            gPairStarted=0; gPairStartedTick=0; gRetry.Reset(); gPairState=PAIR_MODIFY;
          }
          else if(!retained || count!=2){
             if(!valid && gSkippedBar!=Time[0]){
@@ -808,7 +821,7 @@ void OnTick()
             else if(valid && count>0) Print(gLogIdentity,"event=ENTRY_DEFERRED bar=",TimeToString(Time[0])," reason=OLD_PENDING_CANCEL");
             gPairBar=valid ? Time[0] : 0;
             if(valid){ gPairPrice=candidate; gPairLots=lots; }
-            gPairStarted=0; gPairStartedTick=0;
+            gPairStarted=0; gPairStartedTick=0; gRetry.Reset();
             gPairState=PAIR_CANCEL;
          }
       }

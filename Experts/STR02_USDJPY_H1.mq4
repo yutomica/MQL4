@@ -38,6 +38,7 @@
 
 #include <Original/Mail.mqh>
 #include <Original/TradeControl.mqh>
+#include <Original/TradeRetry.mqh>
 #property description "H1 RSI(2) EMA(200)方向押し目・戻り売り。USDJPY H1実運用対応版。"
 
 #define MAGIC 20260913
@@ -80,7 +81,8 @@ double   gSendNumber = 0;
 bool     gSendHandled = false;
 bool     entryRetryPending = false;
 datetime entryRetryBar = 0;
-bool     entryRetryRetried = false;
+TradeRetry gRetry;
+bool     entryRetryRetried = false; // 従来の指値エラー8の短期限
 uint     entryRetryStarted = 0, entryRetryCompleted = 0;
 int      entryRetryCmd = -1;
 int      entryRetrySide = -1;
@@ -233,7 +235,7 @@ int OnInit()
                   IntegerToString((long)GetTickCount()) + " ";
    Print(gLogIdentity, "event=INIT_BEGIN compiled=", __DATETIME__);
    entryRetryPending = false;
-   entryRetryRetried = false;
+   entryRetryRetried = false; gRetry.Reset();
    gTimerEvent=false; gLastQuoteReceived=0;
    if(Period() != PERIOD_H1 || TradeSymbol != "USDJPY" ||
       StringSubstr(Symbol(),0,6) != TradeSymbol)
@@ -527,9 +529,9 @@ void OnTick()
       else exitSaveHealthy=false;
    }
    stateHealthy=exitSaveHealthy; // 全注文を確認し、保存待ちが解消したイベントだけ復帰する。
-   uint retryClock=IsTesting() ? (uint)((long)TimeCurrent()*1000) : GetTickCount();
+   uint retryClock=TR_Now();
    if(entryRetryPending && (!historyReady || !AllowNewEntries || !stateHealthy || occupied || lastExitBar>=bar ||
-      bar != entryRetryBar || (entryRetryRetried && (uint)(retryClock-entryRetryStarted)>5000) ||
+      bar != entryRetryBar || (gRetry.Expired() || (entryRetryRetried && (uint)(retryClock-entryRetryStarted)>5000)) ||
       (entryRetryExpiration > 0 && now >= entryRetryExpiration)))
       entryRetryPending = false;
    // このEAのポジションがある場合、そのバーでは新規エントリーしない。決済したバーも再発注しない。
@@ -610,7 +612,7 @@ void OnTick()
       // 新バーで確定した要求を保存する。未送信では5秒の再送期限を開始しない。
       entryRetryPending = true;
       entryRetryBar = bar;
-      entryRetryRetried = false;
+      entryRetryRetried = false; gRetry.Reset();
       entryRetryStarted = 0; entryRetryCompleted = 0;
       entryRetryCmd = orderCmd;
       entryRetrySide = side;
@@ -623,12 +625,12 @@ void OnTick()
    // 初回未送信と8/141の再送を区別し、保存した要求を同じH1バー内で処理する。
    if(entryRetryPending)
    {
-      if(!historyReady || !AllowNewEntries || !stateHealthy || occupied || lastExitBar>=bar || bar != entryRetryBar || (entryRetryRetried && (uint)(retryClock-entryRetryStarted)>5000) ||
+      if(!historyReady || !AllowNewEntries || !stateHealthy || occupied || lastExitBar>=bar || bar != entryRetryBar || (gRetry.Expired() || (entryRetryRetried && (uint)(retryClock-entryRetryStarted)>5000)) ||
          (entryRetryExpiration > 0 && now >= entryRetryExpiration))
       {
          entryRetryPending = false;
       }
-      else if(quoteFresh && gSendStateReadable && !gReleasePending && gSendNumber <= 0 && (!entryRetryRetried || (uint)(retryClock-entryRetryCompleted)>=2000))
+      else if(quoteFresh && gSendStateReadable && !gReleasePending && gSendNumber <= 0 && (entryRetryRetried ? (uint)(retryClock-entryRetryCompleted)>=2000 : gRetry.Ready()))
       {
          // 送信直前にも安全条件を確認する。指値価格・SL・数量は保持し、成行価格は直前に更新する。
          if(IsTradeAllowed() && (IsTesting() || IsConnected()) && TC_Begin())
@@ -678,7 +680,7 @@ void OnTick()
             }
             else
             {
-               bool retrying = entryRetryRetried;
+               bool retrying = gRetry.attempts>0;
                gSendHandled = false;
                gSendNumber = MathMax(MathAbs(gSendNumber) + 1, (double)TimeLocal() * 1000.0);
                if(!PrepareSendRecord(entryRetryCmd,entryRetryLots))
@@ -741,7 +743,7 @@ void OnTick()
                sendValid=sendValid && sendMarginError==0 && sendFreeAfter>=0.3*retryCapital;
                // 時間判定は口座・注文照会の後にも実施する。実運用は壁時計変更の影響を受けない。
                uint sendClock=IsTesting() ? (uint)((long)TimeCurrent()*1000) : GetTickCount();
-               sendValid=sendValid && (!entryRetryRetried || (uint)(sendClock-entryRetryStarted)<=5000) &&
+               sendValid=sendValid && !gRetry.Expired() && (!entryRetryRetried || (uint)(sendClock-entryRetryStarted)<=5000) &&
                          iTime(Symbol(),PERIOD_H1,0)==entryRetryBar &&
                          (entryRetryExpiration==0 || TimeCurrent()<entryRetryExpiration);
                if(!sendValid || !IsTradeAllowed() || (!IsTesting() && !IsConnected()))
@@ -752,6 +754,7 @@ void OnTick()
                   entryRetryPending=sendValid && gSendNumber<=0;
                   return;
                }
+               gRetry.Sent();
                ResetLastError();
                int retryTicket = OrderSend(Symbol(), entryRetryCmd, entryRetryLots,
                                            sendPrice, slippage, entryRetryStop, 0,
@@ -759,8 +762,7 @@ void OnTick()
                int retryError = GetLastError();
                uint completedClock=IsTesting() ? (uint)((long)TimeCurrent()*1000) : GetTickCount();
                gReleasePending = !TC_End(true);
-               bool unknown = retryTicket < 0 && (retryError == 0 || retryError == 1 ||
-                              retryError == 2 || retryError == 6 || retryError == 128);
+               bool unknown = retryTicket < 0 && TR_Uncertain(retryError);
                gSendKnownTicket=retryTicket; gSendFinished=!unknown;
                if(retryTicket>0 && !IsTesting()) GlobalVariableSet(SendRecordKey()+".k",retryTicket);
                bool saved = !unknown && FinishSendRecord();
@@ -789,7 +791,13 @@ void OnTick()
                {
                   Print(gLogIdentity, retrying ? "event=ENTRY_RETRY_FAILED message=" : "event=ENTRY_FAILED message=",
                         "Entry failed error=", retryError);
-                  if(saved && entryRetryCmd >= OP_BUYLIMIT && (retryError == 8 || retryError == 141))
+                  if(saved && gRetry.Retry141(retryTicket,retryError))
+                  {
+                     entryRetryRetried=false;
+                     Print(gLogIdentity,"event=ENTRY_RETRY_WAIT error=141 attempts=",gRetry.attempts);
+                  }
+                  // 141の再送後は別エラーで短い待機へ戻さない。既存の指値8だけは従来の間隔を維持。
+                  else if(saved && (!retrying || entryRetryRetried) && entryRetryCmd >= OP_BUYLIMIT && retryError==8 && !gRetry.Expired())
                   {
                      if(!entryRetryRetried) entryRetryStarted=completedClock;
                      entryRetryRetried=true; entryRetryCompleted=completedClock;

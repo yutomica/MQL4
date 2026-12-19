@@ -16,12 +16,15 @@
 - SL/TP:
   SLはATR(ATRPeriod)のStopATR倍を予約価格から離して同時発注し、固定TPは置かない。
 - ポジション数・ロット:
-  同一Symbol/Magicは最大1注文。発注試行はSignalTimeframeの各バーで最大1回、決済バーは再入場しない。
+  同一Symbol/Magicは最大1注文。新規候補は各H1足で最大1件。141だけ同じ価格・数量で期限内に限定再送、決済バーは再入場しない。
   残高と有効証拠金の小さい方に対するSL損失率で計算し、ロットステップ単位で切り下げる。
 */
 
 #property strict
 #property description "価格チャネル逆指値・EMA120フィルター・ATR追尾。"
+
+#include <Original/TradeControl.mqh>
+#include <Original/TradeRetry.mqh>
 
 #define MAGIC 20261004
 #define COMMENT "STR06_USDJPY_H1"
@@ -58,6 +61,14 @@ datetime gLastTradeBar = 0, gLastExitBar = 0, gEntryOpportunityBar = 0, gTrailRe
 int gTrailTicket = 0, gEntryWaitTicket = 0;
 double gTrailStop = 0;
 bool gEntryReady = false, gStateHealthy = true;
+TradeRetry gRetry;
+bool gReleasePending=false, gExpiryWait=false;
+uint gExpiredAt=0;
+datetime gCandidateBar=0,gPendingExpiry=0;
+int gCandidateSide=-1;
+double gPrice=0,gStop=0,gLots=0;
+int gDeleteTicket=0;
+datetime gDeleteAfter=0;
 int gExitTickets[];
 datetime gExitRetryTimes[];
 // テスター内だけで日次の有効証拠金・残高を記録する。
@@ -80,6 +91,8 @@ int OnInit()
       BrokerWinterUTCOffset < -12 || BrokerWinterUTCOffset>14 ||
       BrokerSummerUTCOffset < -12 || BrokerSummerUTCOffset>14)
       return(INIT_PARAMETERS_INCORRECT);
+   if(!TC_Init(2000)) return INIT_FAILED;
+   gRetry.Reset();gCandidateBar=0;gReleasePending=false;gExpiryWait=false;gDeleteTicket=0;gEntryWaitTicket=0;gPendingExpiry=0;
    // 再起動しても注文・決済要求を引き継ぐ。原本STR06と同じMagic・短い保存キーを使用する
    string scope=AccountServer()+"|"+Symbol();
    uint scopeHash=2166136261;
@@ -102,6 +115,8 @@ int OnInit()
          }
          if(OrderSymbol()!=Symbol() || OrderMagicNumber()!=MAGIC ||
             (OrderType()!=OP_BUY && OrderType()!=OP_SELL && OrderType()!=OP_BUYSTOP && OrderType()!=OP_SELLSTOP)) continue;
+         if(pool==0 && (OrderType()==OP_BUYSTOP || OrderType()==OP_SELLSTOP))
+         {gEntryWaitTicket=OrderTicket();gPendingExpiry=OrderExpiration();}
          int openedShift=iBarShift(Symbol(),SignalTimeframe,OrderOpenTime(),false);
          datetime openedBar=(openedShift>=0 ? iTime(Symbol(),SignalTimeframe,openedShift) : 0);
          if(openedBar>gLastTradeBar) gLastTradeBar=openedBar;
@@ -138,6 +153,7 @@ int OnInit()
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
 {
+   if(gReleasePending) gReleasePending=!TC_End(true);
    if(IsTesting() && gEquityFile!=INVALID_HANDLE)
    {
       if(gEquityLastTick>0)
@@ -156,6 +172,8 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
 {
+   if(gReleasePending) gReleasePending=!TC_End(true);
+   if(gReleasePending) return;
    // サーバー時刻をUTCへ換算し、金曜20時以降と週末の全決済条件を判定する
    datetime now=TimeCurrent();
    if(IsTesting() && gEquityFile!=INVALID_HANDLE)
@@ -190,13 +208,17 @@ void OnTick()
                      iTime(Symbol(),SignalTimeframe,requiredBars-1)>0 && iTime(Symbol(),SignalTimeframe,1)>0 &&
                      iTime(Symbol(),SignalTimeframe,1)+PeriodSeconds(SignalTimeframe)<=now);
    bool newBar=(seriesReady && bar!=gLastBar);
-   if(newBar){gLastBar=bar;gEntryOpportunityBar=0;gEntryWaitTicket=0;}
+   if(newBar){gLastBar=bar;gEntryOpportunityBar=0;gCandidateBar=0;gRetry.Reset();}
    if(newBar)
    {
       for(int h=OrdersHistoryTotal()-1;h>=0;h--)
       {
          if(!OrderSelect(h,SELECT_BY_POS,MODE_HISTORY))
          {Print(gLogIdentity,"event=HISTORY_SELECT_FAILED error=",GetLastError());gStateHealthy=false;return;}
+         if(OrderSymbol()==Symbol() && OrderMagicNumber()==MAGIC &&
+            (OrderType()==OP_BUYSTOP || OrderType()==OP_SELLSTOP) &&
+            OrderCloseTime()>=bar && OrderExpiration()>0 && OrderCloseTime()>=OrderExpiration())
+         {gExpiredAt=TR_Now();gExpiryWait=true;}
          if(OrderSymbol()==Symbol() && OrderMagicNumber()==MAGIC &&
             (OrderType()==OP_BUY || OrderType()==OP_SELL) && OrderCloseTime()>=bar)
             gLastExitBar=bar;
@@ -209,13 +231,18 @@ void OnTick()
    {
       if(!OrderSelect(i,SELECT_BY_POS,MODE_TRADES)){Print(gLogIdentity,"event=ORDER_SELECT_FAILED error=",GetLastError());return;}
       if(OrderSymbol()!=Symbol() || OrderMagicNumber()!=MAGIC) continue;
-      occupied++;
+      occupied++;gCandidateBar=0;
       if(OrderType()!=OP_BUY && OrderType()!=OP_SELL && OrderType()!=OP_BUYSTOP && OrderType()!=OP_SELLSTOP) continue;
       int ticket=OrderTicket(),side=OrderType();
       int held=iBarShift(Symbol(),SignalTimeframe,OrderOpenTime(),false);
       bool isPending=(side==OP_BUYSTOP || side==OP_SELLSTOP);
-      if(newBar && isPending && OrderExpiration()>0 && now>=OrderExpiration())
-      {gEntryOpportunityBar=bar;gEntryWaitTicket=ticket;}
+      if(isPending)
+      {
+         gEntryWaitTicket=ticket;gPendingExpiry=OrderExpiration();
+         if(newBar && gPendingExpiry>0 && now>=gPendingExpiry) gEntryOpportunityBar=bar;
+      }
+      else if(ticket==gEntryWaitTicket)
+      {gEntryWaitTicket=0;gPendingExpiry=0;gEntryOpportunityBar=0;}
       // 日次期限・保有期限・予約注文の有効期限を判定する
       bool timeExit=false;
       if(ExitMinuteUTC>=0)
@@ -283,15 +310,23 @@ void OnTick()
             if(side==OP_BUY ? gTrailStop>=Bid : gTrailStop<=Ask) mustExit=true;
             else if(now>=gTrailRetryTime)
             {
-               gTrailRetryTime=now+5;
+               if(gReleasePending || !TC_Begin()) continue;
+               RefreshRates();
                double stopGap=MarketInfo(Symbol(),MODE_STOPLEVEL)*Point;
                double freezeGap=MarketInfo(Symbol(),MODE_FREEZELEVEL)*Point;
                double gap=(side==OP_BUY ? Bid-gTrailStop : gTrailStop-Ask);
+               if(!OrderSelect(ticket,SELECT_BY_TICKET) || OrderCloseTime()!=0 || OrderType()!=side ||
+                  OrderSymbol()!=Symbol() || OrderMagicNumber()!=MAGIC ||
+                  (OrderStopLoss()>0 && (side==OP_BUY ? gTrailStop<=OrderStopLoss() : gTrailStop>=OrderStopLoss())))
+               {TC_End(false);continue;}
                if(gap>=stopGap+priceTick && gap>freezeGap+priceTick && IsTradeAllowed() && (IsTesting() || IsConnected()))
                {
                   ResetLastError();
-                  if(!OrderModify(ticket,OrderOpenPrice(),gTrailStop,OrderTakeProfit(),0,clrNONE))
-                     Print(gLogIdentity,"event=TRAIL_MODIFY_FAILED ticket=",ticket," error=",GetLastError()," retry_after_seconds=5");
+                  bool modified=OrderModify(ticket,OrderOpenPrice(),gTrailStop,OrderTakeProfit(),0,clrNONE);
+                  int modifyError=GetLastError();
+                  gReleasePending=!TC_End(true);gTrailRetryTime=TimeCurrent()+5;
+                  if(!modified)
+                     Print(gLogIdentity,"event=TRAIL_MODIFY_FAILED ticket=",ticket," error=",modifyError," retry_after_seconds=5");
                   else
                   {
                      gTrailStop=0;
@@ -299,12 +334,13 @@ void OnTick()
                      {if(!GlobalVariableDel(trailKey)) Print(gLogIdentity,"event=TRAIL_STATE_CLEANUP_FAILED ticket=",ticket," error=",GetLastError());GlobalVariablesFlush();}
                   }
                }
+               else TC_End(false);
             }
          }
       }
       if(!mustExit && pending<0 && !saved) continue;
       // 決済要求をチケット別に保持し、失敗時は5秒以上空けて再試行する
-      if(pending<0)
+      if(!isPending && pending<0)
       {
          int size=ArraySize(gExitTickets);
          bool retryResized=(ArrayResize(gExitRetryTimes,size+1)==size+1);
@@ -313,36 +349,41 @@ void OnTick()
          {ArrayResize(gExitTickets,size);ArrayResize(gExitRetryTimes,size);gStateHealthy=false;Print(gLogIdentity,"event=EXIT_REQUEST_RETAIN_FAILED ticket=",ticket);return;}
          pending=size;gExitTickets[pending]=ticket;gExitRetryTimes[pending]=0;
       }
-      if(!IsTesting() && !saved)
+      if(!isPending && !IsTesting() && !saved)
       {
          ResetLastError();
          if(GlobalVariableSet(key,1.0)==0){gStateHealthy=false;Print(gLogIdentity,"event=EXIT_STATE_SAVE_FAILED ticket=",ticket," error=",GetLastError());}
          else GlobalVariablesFlush();
       }
-      if(now<gExitRetryTimes[pending]) continue;
+      // 取消の再試行を建玉の決済要求に引き継がない。
+      if(isPending ? (gDeleteTicket==ticket && now<gDeleteAfter) : now<gExitRetryTimes[pending]) continue;
       if(!IsTradeAllowed() || (!IsTesting() && !IsConnected())) continue;
+      if(gReleasePending || !TC_Begin()) continue;
       RefreshRates();
       ResetLastError();
-      if(!OrderSelect(ticket,SELECT_BY_TICKET)){Print(gLogIdentity,"event=EXIT_SELECT_FAILED ticket=",ticket," error=",GetLastError());continue;}
-      if(OrderCloseTime()!=0 || OrderSymbol()!=Symbol() || OrderMagicNumber()!=MAGIC || OrderType()!=side) continue;
+      if(!OrderSelect(ticket,SELECT_BY_TICKET)){Print(gLogIdentity,"event=EXIT_SELECT_FAILED ticket=",ticket," error=",GetLastError());TC_End(false);continue;}
+      if(OrderCloseTime()!=0 || OrderSymbol()!=Symbol() || OrderMagicNumber()!=MAGIC || OrderType()!=side) {TC_End(false);continue;}
       // 注文の再選択後に約定状態・凍結距離を確認し、予約取消または成行決済する
       double exitPrice=(side==OP_BUY || side==OP_SELLSTOP ? Bid : Ask);
       double freeze=MarketInfo(Symbol(),MODE_FREEZELEVEL)*Point;
-      if(exitPrice<=0) continue;
+      if(exitPrice<=0) {TC_End(false);continue;}
       if(isPending)
       {
          double pendingDistance=(side==OP_BUYSTOP ? OrderOpenPrice()-Ask : Bid-OrderOpenPrice());
-         if(freeze>0 && pendingDistance<=freeze) continue;
+         if(freeze>0 && pendingDistance<=freeze) {TC_End(false);continue;}
       }
       else if(freeze>0 &&
          ((OrderStopLoss()>0 && (side==OP_BUY ? exitPrice-OrderStopLoss() : OrderStopLoss()-exitPrice)<=freeze) ||
           (OrderTakeProfit()>0 && (side==OP_BUY ? OrderTakeProfit()-exitPrice : exitPrice-OrderTakeProfit())<=freeze)))
-         continue; // 凍結距離を外れるまで決済要求を保持する
-      gExitRetryTimes[pending]=now+5;
+         {TC_End(false);continue;} // 凍結距離を外れるまで決済要求を保持する
       ResetLastError();
       bool exitOK=(isPending ? OrderDelete(ticket,clrNONE) : OrderClose(ticket,OrderLots(),exitPrice,Slippage,clrNONE));
+      int exitError=GetLastError();
+      gReleasePending=!TC_End(true);
+      if(isPending){gDeleteTicket=ticket;gDeleteAfter=TimeCurrent()+5;}
+      else gExitRetryTimes[pending]=TimeCurrent()+5;
       if(!exitOK)
-         Print(gLogIdentity,"event=",isPending ? "PENDING_DELETE_FAILED" : "EXIT_FAILED"," ticket=",ticket," error=",GetLastError()," retry_after_seconds=5");
+         Print(gLogIdentity,"event=",isPending ? "PENDING_DELETE_FAILED" : "EXIT_FAILED"," ticket=",ticket," error=",exitError," retry_after_seconds=5");
       else
       {
          occupied--;
@@ -352,6 +393,7 @@ void OnTick()
             if(!IsTesting() && GlobalVariableCheck(trailKey))
             {if(!GlobalVariableDel(trailKey)) Print(gLogIdentity,"event=TRAIL_STATE_CLEANUP_FAILED ticket=",ticket," error=",GetLastError());GlobalVariablesFlush();}
          }
+         if(pending<0) continue;
          int last=ArraySize(gExitTickets)-1;
          gExitTickets[pending]=gExitTickets[last];gExitRetryTimes[pending]=gExitRetryTimes[last];
          ArrayResize(gExitTickets,last);ArrayResize(gExitRetryTimes,last);
@@ -360,84 +402,139 @@ void OnTick()
       }
    }
 
-   // 占有注文、同一バーの再発注、時間外、状態保存の失敗がある場合は新規注文を行わない
-   if(occupied>0 || closedThisTick || (!newBar && gEntryOpportunityBar!=bar) || !seriesReady || !gStateHealthy ||
-      weekendFlat || utcMinute<EntryStartUTC || utcMinute>=EntryEndUTC ||
-      (ExitMinuteUTC>=0 && utcMinute>=ExitMinuteUTC) || gLastTradeBar>=bar || gLastExitBar>=bar) return;
-   // 新バーで期限切れ注文の取消を待った場合は、完了後に同じバーの発注判定を再開する
-   if(gEntryOpportunityBar==bar && gEntryWaitTicket>0)
+   // 注文一覧から先に消えても、終了・約定が確認できるまで次の注文を送らない。
+   if(occupied==0 && gEntryWaitTicket>0)
    {
-      ResetLastError();
-      if(!OrderSelect(gEntryWaitTicket,SELECT_BY_TICKET))
-      {Print(gLogIdentity,"event=ENTRY_WAIT_SELECT_FAILED ticket=",gEntryWaitTicket," error=",GetLastError());return;}
-      if(OrderCloseTime()==0) return;
-      if((OrderType()==OP_BUY || OrderType()==OP_SELL) && OrderCloseTime()>=bar)
-      {gLastExitBar=bar;gEntryOpportunityBar=0;return;}
+      if(newBar && gPendingExpiry>0 && now>=gPendingExpiry) gEntryOpportunityBar=bar;
+      if(!OrderSelect(gEntryWaitTicket,SELECT_BY_TICKET) ||
+         OrderMagicNumber()!=MAGIC || OrderSymbol()!=Symbol() || OrderCloseTime()==0) return;
+      if(OrderType()==OP_BUY || OrderType()==OP_SELL)
+      {
+         if(OrderCloseTime()>=bar) gLastExitBar=bar;
+         gEntryOpportunityBar=0;
+      }
+      else if(gPendingExpiry>0 && OrderCloseTime()>=gPendingExpiry && OrderCloseTime()>=bar)
+      {gExpiredAt=TR_Now();gExpiryWait=true;}
+      gEntryWaitTicket=0;gPendingExpiry=0;
    }
-   if(!IsTradeAllowed() || (!IsTesting() && !IsConnected())) return;
-   RefreshRates();
-   double pip=Point*(Digits==3 || Digits==5 ? 10.0 : 1.0);
-   if(Bid<=0 || Ask<=Bid || Ask-Bid>MaxSpreadPips*pip) return;
+   // 明示的な売買停止を実行権の待機と混同しない。
+   if((IsTesting() && !IsTradeAllowed()) || (!IsTesting() &&
+      (!IsConnected() || !MQLInfoInteger(MQL_TRADE_ALLOWED) || !TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))))
+   {gCandidateBar=0;gEntryOpportunityBar=0;return;}
+   // 占有注文、同一バーの再発注、時間外、状態保存の失敗がある場合は新規注文を行わない
+   if(gCandidateBar!=bar) gCandidateBar=0;
+   if(occupied>0 || closedThisTick || !seriesReady || !gStateHealthy ||
+      weekendFlat || utcMinute<EntryStartUTC || utcMinute>=EntryEndUTC ||
+      (ExitMinuteUTC>=0 && utcMinute>=ExitMinuteUTC) || gLastExitBar>=bar)
+   {gCandidateBar=0;return;}
+   if(gCandidateBar==0)
+   {
+      if((!newBar && gEntryOpportunityBar!=bar) || gLastTradeBar>=bar) return;
+      RefreshRates();
+      double pip=Point*(Digits==3 || Digits==5 ? 10.0 : 1.0);
+      if(Bid<=0 || Ask<=Bid || Ask-Bid>MaxSpreadPips*pip) return;
 
-   // 直前確定足のEMA120で方向を決め、確定済みチャネルの外側へ逆指値を置く
-   double atr=iATR(Symbol(),SignalTimeframe,ATRPeriod,1);
-   if(atr<=0) return;
-   double c1=iClose(Symbol(),SignalTimeframe,1);
-   double ema1=iMA(Symbol(),SignalTimeframe,120,0,MODE_EMA,PRICE_CLOSE,1);
-   int highShift=iHighest(Symbol(),SignalTimeframe,MODE_HIGH,ChannelBars,1);
-   int lowShift=iLowest(Symbol(),SignalTimeframe,MODE_LOW,ChannelBars,1);
-   if(highShift<0 || lowShift<0 || c1<=0 || ema1<=0) return;
-   double upper=iHigh(Symbol(),SignalTimeframe,highShift),lower=iLow(Symbol(),SignalTimeframe,lowShift);
-   if(upper<=0 || lower<=0 || upper<lower) return;
-   int side=-1;
-   if(c1>ema1) side=OP_BUY;
-   if(c1<ema1) side=OP_SELL;
-   if(side<0) return;
-   // 銘柄の価格刻み・ロット刻み・損失換算値を取得する
+      // 直前確定足のEMA120で方向を決め、確定済みチャネルの外側へ逆指値を置く
+      double atr=iATR(Symbol(),SignalTimeframe,ATRPeriod,1);
+      if(atr<=0) return;
+      double c1=iClose(Symbol(),SignalTimeframe,1);
+      double ema1=iMA(Symbol(),SignalTimeframe,120,0,MODE_EMA,PRICE_CLOSE,1);
+      int highShift=iHighest(Symbol(),SignalTimeframe,MODE_HIGH,ChannelBars,1);
+      int lowShift=iLowest(Symbol(),SignalTimeframe,MODE_LOW,ChannelBars,1);
+      if(highShift<0 || lowShift<0 || c1<=0 || ema1<=0) return;
+      double upper=iHigh(Symbol(),SignalTimeframe,highShift),lower=iLow(Symbol(),SignalTimeframe,lowShift);
+      if(upper<=0 || lower<=0 || upper<lower) return;
+      int side=-1;
+      if(c1>ema1) side=OP_BUY;
+      if(c1<ema1) side=OP_SELL;
+      if(side<0) return;
+      // 銘柄の価格刻み・ロット刻み・損失換算値を取得する
+      double tick=SymbolInfoDouble(Symbol(),SYMBOL_TRADE_TICK_SIZE);
+      if(tick<=0) tick=Point;
+      double tv=MarketInfo(Symbol(),MODE_TICKVALUE),step=MarketInfo(Symbol(),MODE_LOTSTEP);
+      double minLot=MarketInfo(Symbol(),MODE_MINLOT),maxLot=MarketInfo(Symbol(),MODE_MAXLOT);
+      if(tick<=0 || tv<=0 || step<=0 || minLot<=0 || maxLot<minLot) return;
+      // 買いはBid高値に現在spreadを加算。既に突破済み、または最小距離未満なら見送る
+      double entry=(side==OP_BUY ? upper+Ask-Bid : lower);
+      entry=NormalizeDouble((side==OP_BUY ? MathCeil(entry/tick) : MathFloor(entry/tick))*tick,Digits);
+      double minDist=MarketInfo(Symbol(),MODE_STOPLEVEL)*Point+tick;
+      if((side==OP_BUY && (entry-Ask<minDist)) ||
+         (side==OP_SELL && (Bid-entry<minDist))) return;
+      // 初期SLをATR倍率で設定し、予約期限を現在のH1バー終端にそろえる
+      double stop=entry+(side==OP_BUY ? -StopATR : StopATR)*atr;
+      stop=NormalizeDouble((side==OP_BUY ? MathFloor(stop/tick) : MathCeil(stop/tick))*tick,Digits);
+      if(stop<=0 || MathAbs(entry-stop)<minDist) return;
+      datetime expiration=bar+PeriodSeconds(SignalTimeframe);
+      if(expiration<=now) return;
+      // 残高と有効証拠金の小さい方を基準に、初期SL損失額からロットを切り下げる
+      double capital=MathMin(AccountBalance(),AccountEquity()),risk=MathAbs(entry-stop)/tick*tv;
+      if(capital<=0 || risk<=0) return;
+      double lots=MathMin(capital*EntryRiskPercent/100.0/risk,maxLot);
+      lots=NormalizeDouble(MathFloor((lots+1e-10)/step)*step,8);
+      if(lots<minLot) return;
+      ResetLastError();
+      // 発注後も基準資産の30%以上の余剰証拠金を確保する
+      double freeAfter=AccountFreeMarginCheck(Symbol(),side,lots);
+      int marginError=GetLastError();
+      if(marginError!=0 || freeAfter<0.3*capital) return;
+      gCandidateBar=bar;gCandidateSide=side;gPrice=entry;gStop=stop;gLots=lots;
+      gRetry.Reset();gEntryOpportunityBar=0;gEntryWaitTicket=0;
+   }
+   if(gExpiryWait && (uint)(TR_Now()-gExpiredAt)<2000) return;
+   gExpiryWait=false;
+   if(gRetry.Expired())
+   {Print(gLogIdentity,"event=ENTRY_SKIPPED reason=RETRY_TIMEOUT");gCandidateBar=0;return;}
+   if(!gRetry.Ready() || gReleasePending || !TC_Begin()) return;
+   for(int pool=0;pool<2;pool++)
+   {
+      int total=pool==0 ? OrdersTotal() : OrdersHistoryTotal();
+      for(int idx=total-1;idx>=0;idx--)
+      {
+         if(!OrderSelect(idx,SELECT_BY_POS,pool==0 ? MODE_TRADES : MODE_HISTORY) ||
+            (OrderSymbol()==Symbol() && OrderMagicNumber()==MAGIC &&
+            (pool==0 || (OrderCloseTime()>=bar && (OrderType()==OP_BUY || OrderType()==OP_SELL)))))
+         {TC_End(false);gCandidateBar=0;return;}
+      }
+   }
+   if(!IsTesting() && gRetry.attempts==0)
+   {
+      if(GlobalVariableSet(gTradeBarKey,(double)bar)==0)
+      {gStateHealthy=false;Print(gLogIdentity,"event=TRADE_BAR_SAVE_FAILED error=",GetLastError());TC_End(false);gCandidateBar=0;return;}
+      GlobalVariablesFlush();
+   }
+   // 逆指値は初回の価格と数量を維持し、取消後の待機中に突破した場合は見送る。
+   RefreshRates();
+   datetime expiration=bar+PeriodSeconds(SignalTimeframe);
+   int sendMinute=(int)(((TimeCurrent()-utcOffset*3600)%86400)/60);
+   double pip=Point*(Digits==3 || Digits==5 ? 10.0 : 1.0);
    double tick=SymbolInfoDouble(Symbol(),SYMBOL_TRADE_TICK_SIZE);
    if(tick<=0) tick=Point;
    double tv=MarketInfo(Symbol(),MODE_TICKVALUE),step=MarketInfo(Symbol(),MODE_LOTSTEP);
-   double minLot=MarketInfo(Symbol(),MODE_MINLOT),maxLot=MarketInfo(Symbol(),MODE_MAXLOT);
-   if(tick<=0 || tv<=0 || step<=0 || minLot<=0 || maxLot<minLot) return;
-   // 買いはBid高値に現在spreadを加算。既に突破済み、または最小距離未満なら見送る
-   double entry=(side==OP_BUY ? upper+Ask-Bid : lower);
-   entry=NormalizeDouble((side==OP_BUY ? MathCeil(entry/tick) : MathFloor(entry/tick))*tick,Digits);
    double minDist=MarketInfo(Symbol(),MODE_STOPLEVEL)*Point+tick;
-   if((side==OP_BUY && (entry-Ask<minDist)) ||
-      (side==OP_SELL && (Bid-entry<minDist))) return;
-   // 初期SLをATR倍率で設定し、予約期限を現在のH1バー終端にそろえる
-   double stop=entry+(side==OP_BUY ? -StopATR : StopATR)*atr;
-   stop=NormalizeDouble((side==OP_BUY ? MathFloor(stop/tick) : MathCeil(stop/tick))*tick,Digits);
-   if(stop<=0 || MathAbs(entry-stop)<minDist) return;
-   datetime expiration=bar+PeriodSeconds(SignalTimeframe);
-   if(expiration<=now) return;
-   // 残高と有効証拠金の小さい方を基準に、初期SL損失額からロットを切り下げる
-   double capital=MathMin(AccountBalance(),AccountEquity()),risk=MathAbs(entry-stop)/tick*tv;
-   if(capital<=0 || risk<=0) return;
-   double lots=MathMin(capital*EntryRiskPercent/100.0/risk,maxLot);
-   lots=NormalizeDouble(MathFloor((lots+1e-10)/step)*step,8);
-   if(lots<minLot) return;
+   double capital=MathMin(AccountBalance(),AccountEquity());
    ResetLastError();
-   // 発注後も基準資産の30%以上の余剰証拠金を確保する
-   double freeAfter=AccountFreeMarginCheck(Symbol(),side,lots);
+   double freeAfter=AccountFreeMarginCheck(Symbol(),gCandidateSide,gLots);
    int marginError=GetLastError();
-   if(marginError!=0 || freeAfter<0.3*capital) return;
-   // タイムアウトで約定結果が不明な場合も二重発注しないよう、送信前に当該バーを消費する
-   gLastTradeBar = bar;gEntryOpportunityBar=0;gEntryWaitTicket=0;
-   if(!IsTesting())
-   {
-      ResetLastError();
-      if(GlobalVariableSet(gTradeBarKey, (double)bar) == 0)
-      {
-         gStateHealthy = false;
-         Print(gLogIdentity, "event=TRADE_BAR_SAVE_FAILED error=", GetLastError());
-         return;
-      }
-      GlobalVariablesFlush();
-   }
+   if(!IsTradeAllowed() || (!IsTesting() && !IsConnected()) || !gRetry.Ready() ||
+      TimeCurrent()>=expiration || iTime(Symbol(),SignalTimeframe,0)!=bar ||
+      sendMinute<EntryStartUTC || sendMinute>=EntryEndUTC || (ExitMinuteUTC>=0 && sendMinute>=ExitMinuteUTC) ||
+      (TimeDayOfWeek(nowUTC)==5 && sendMinute>=1200) || Bid<=0 || Ask<=Bid || Ask-Bid>MaxSpreadPips*pip ||
+      tick<=0 || tv<=0 || step<=0 || gLots<MarketInfo(Symbol(),MODE_MINLOT) || gLots>MarketInfo(Symbol(),MODE_MAXLOT) ||
+      MathAbs(gLots/step-MathRound(gLots/step))>1e-7 || MathAbs(gPrice-gStop)<minDist ||
+      (gCandidateSide==OP_BUY ? gPrice-Ask : Bid-gPrice)<minDist ||
+      capital<=0 || MathAbs(gPrice-gStop)/tick*tv*gLots>capital*EntryRiskPercent/100.0+1e-8 ||
+      marginError!=0 || freeAfter<0.3*capital)
+   {TC_End(false);gCandidateBar=0;Print(gLogIdentity,"event=ENTRY_SKIPPED reason=SEND_RECHECK");return;}
+   gLastTradeBar=bar;
+   int orderType=(gCandidateSide==OP_BUY ? OP_BUYSTOP : OP_SELLSTOP);
+   gRetry.Sent();
    ResetLastError();
-   // SLを同時指定して逆指値を送信する（固定TPなし、予約期限の拒否はログへ記録）
-   int orderType=(side==OP_BUY ? OP_BUYSTOP : OP_SELLSTOP);
-   int newTicket=OrderSend(Symbol(),orderType,lots,entry,Slippage,stop,0,COMMENT,MAGIC,expiration,clrNONE);
-   if(newTicket <= 0){Print(gLogIdentity,"event=ENTRY_FAILED error=",GetLastError()," message=no further entry attempt on this signal bar");return;}
+   int newTicket=OrderSend(Symbol(),orderType,gLots,gPrice,Slippage,gStop,0,COMMENT,MAGIC,expiration,clrNONE);
+   int error=GetLastError();
+   gReleasePending=!TC_End(true);
+   if(gRetry.Retry141(newTicket,error))
+   {Print(gLogIdentity,"event=ENTRY_RETRY_WAIT error=141 attempts=",gRetry.attempts);return;}
+   gCandidateBar=0;
+   if(newTicket>0) {gEntryWaitTicket=newTicket;gPendingExpiry=expiration;}
+   else Print(gLogIdentity,"event=ENTRY_FAILED error=",error," attempts=",gRetry.attempts);
 }
